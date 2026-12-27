@@ -1,0 +1,40 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.secret
+secrets/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Local workout data, databases & exports
+data/
+workouts/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.tcx
+*.fit
+
+# Logs & OS files
+*.log
+logs/
+.DS_Store

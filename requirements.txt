@@ -1,0 +1,5 @@
+fastapi
+uvicorn[standard]
+pyserial
+httpx
+python-dotenv

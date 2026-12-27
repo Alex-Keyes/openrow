@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenRow — WaterRower S4 Live</title>
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 16c2 0 2-2 4-2s2 2 4 2 2-2 4-2 2 2 4 2 2-2 4-2" />
+            <path d="M2 20c2 0 2-2 4-2s2 2 4 2 2-2 4-2 2 2 4 2 2-2 4-2" />
+            <path d="M5 11l14-7" />
+            <path d="M16 4l3 0l0 3" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">OpenRow</div>
+          <div class="brand-sub" id="s4-port-label">WaterRower S4</div>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <div class="pill" id="s4-pill" title="WaterRower S4 USB status">
+          <span class="dot" id="s4-dot"></span>
+          <span id="s4-status-text">Connecting…</span>
+        </div>
+        <button class="pill pill-btn" id="opengym-pill" title="OpenGym integration settings">
+          <span class="dot" id="og-dot"></span>
+          <span id="og-status-text">OpenGym</span>
+        </button>
+        <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <main class="main">
+      <!-- Live Ergometer Section -->
+      <section class="card erg-card">
+        <div class="erg-header">
+          <div class="session-badge" id="session-badge">
+            <span class="pulse-ring" id="stroke-ring"></span>
+            <span id="session-state-text">Ready — Pull handle to start</span>
+          </div>
+          <div class="controls">
+            <button class="btn btn-primary" id="btn-start">Start</button>
+            <button class="btn btn-success hidden" id="btn-save">Finish &amp; Save</button>
+            <button class="btn btn-ghost hidden" id="btn-discard">Discard</button>
+            <button class="btn btn-outline" id="btn-reset" title="Reset WaterRower S4 monitor counters to zero">Reset S4</button>
+          </div>
+        </div>
+
+        <div class="hero-grid">
+          <div class="metric-hero">
+            <div class="metric-label">SPLIT <span class="unit">/500m</span></div>
+            <div class="metric-value hero-num" id="m-split">--:--</div>
+            <div class="metric-sub">Avg <span id="m-avg-split">--:--</span> /500m</div>
+          </div>
+          <div class="metric-hero">
+            <div class="metric-label">DISTANCE <span class="unit">m</span></div>
+            <div class="metric-value hero-num" id="m-distance">0</div>
+            <div class="metric-sub"><span id="m-speed">0.00</span> m/s</div>
+          </div>
+          <div class="metric-hero">
+            <div class="metric-label">TIME</div>
+            <div class="metric-value hero-num" id="m-time">0:00</div>
+            <div class="metric-sub" id="m-idle-note">Auto-detect active</div>
+          </div>
+        </div>
+
+        <div class="sub-grid">
+          <div class="metric-box">
+            <div class="metric-label">POWER</div>
+            <div class="metric-value"><span id="m-watts">0</span> <span class="unit">W</span></div>
+            <div class="metric-sub">Avg <span id="m-avg-watts">0</span> W</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">STROKE RATE</div>
+            <div class="metric-value"><span id="m-spm">0</span> <span class="unit">spm</span></div>
+            <div class="metric-sub">Avg <span id="m-avg-spm">0</span> · <span id="m-phase">idle</span></div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">STROKES</div>
+            <div class="metric-value" id="m-strokes">0</div>
+            <div class="metric-sub" id="m-dist-per-stroke">— m/stroke</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">CALORIES</div>
+            <div class="metric-value"><span id="m-kcal">0</span> <span class="unit">kcal</span></div>
+            <div class="metric-sub">S4 energy</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">HEART RATE</div>
+            <div class="metric-value"><span id="m-hr">--</span> <span class="unit">bpm</span></div>
+            <div class="metric-sub">S4 HR receiver</div>
+          </div>
+        </div>
+
+        <div class="chart-wrap">
+          <div class="chart-header">
+            <span class="chart-title">Live Telemetry</span>
+            <span class="chart-legend">
+              <span class="leg leg-watts">Watts</span>
+              <span class="leg leg-spm">SPM</span>
+            </span>
+          </div>
+          <div class="chart-stage chart-stage-live">
+            <canvas id="live-chart"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- Workout History -->
+      <section class="card history-card">
+        <div class="section-header">
+          <div>
+            <h2>Workout History</h2>
+            <p class="muted" id="history-summary">Saved locally as .fit &amp; .tcx</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-refresh">Refresh</button>
+        </div>
+        <div id="history-list" class="history-list">
+          <div class="empty-state">No saved workouts yet. Pull the handle or hit Start to record a row.</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Workout Detail Modal -->
+  <div id="detail-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="detail-modal"></div>
+    <div class="modal-panel modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="detail-title">Workout</h3>
+          <div class="muted" id="detail-date"></div>
+        </div>
+        <button class="icon-btn" data-close="detail-modal" aria-label="Close">&times;</button>
+      </div>
+      <div class="detail-stats" id="detail-stats"></div>
+      <div class="chart-wrap">
+        <div class="chart-header">
+          <span class="chart-title">Session Profile</span>
+          <span class="chart-legend">
+            <span class="leg leg-watts">Watts</span>
+            <span class="leg leg-spm">SPM</span>
+          </span>
+        </div>
+        <div class="chart-stage chart-stage-detail">
+          <canvas id="detail-chart"></canvas>
+        </div>
+      </div>
+      <div class="detail-actions" id="detail-actions"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="settings-modal"></div>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3>OpenRow Settings</h3>
+        <button class="icon-btn" data-close="settings-modal" aria-label="Close">&times;</button>
+      </div>
+      <form id="settings-form" class="form">
+        <div class="form-section-title">OpenGym &amp; Strava Sync</div>
+        <label class="field">
+          <span>OpenGym API URL</span>
+          <input type="url" id="set-opengym-url" placeholder="http://127.0.0.1:3001" />
+        </label>
+        <label class="field">
+          <span>OpenGym API Token (<code>ogt_…</code>)</span>
+          <input type="password" id="set-opengym-token" placeholder="Paste token from OpenGym Settings → Integrations → API tokens" autocomplete="off" />
+          <small class="hint" id="token-hint">Create a scoped token in OpenGym with <strong>Workouts: Change directly</strong>. When Strava is enabled in OpenGym, synced rowing workouts upload to Strava automatically as Rowing. You can also download <code>.fit</code>/<code>.tcx</code> files directly.</small>
+        </label>
+        <label class="checkbox-field">
+          <input type="checkbox" id="set-opengym-auto" />
+          <span>Auto-sync finished workouts to OpenGym</span>
+        </label>
+        <div class="row-actions">
+          <button type="button" class="btn btn-outline btn-sm" id="btn-test-opengym">Test OpenGym Connection</button>
+          <span id="test-opengym-result" class="test-result"></span>
+        </div>
+
+        <div class="form-section-title">WaterRower S4 &amp; Auto-Detection</div>
+        <div class="two-col">
+          <label class="field">
+            <span>Auto-finish idle timeout (sec)</span>
+            <input type="number" id="set-idle-sec" min="15" max="1800" />
+          </label>
+          <label class="field">
+            <span>Min distance to auto-save (m)</span>
+            <input type="number" id="set-min-meters" min="10" max="5000" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Serial Port Override (optional)</span>
+          <input type="text" id="set-serial-port" placeholder="Leave blank for auto-detect (/dev/serial/by-id/*WR-S4*)" />
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="settings-modal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=2"></script>
+</body>
+</html>
