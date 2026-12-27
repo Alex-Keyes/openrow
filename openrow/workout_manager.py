@@ -1,8 +1,9 @@
-"""Workout session state machine: auto-detect start/finish, 1 Hz sampling, export, and OpenGym sync."""
+"""Workout session state machine: auto-detect start/finish, 1 Hz sampling, live splits, projections, ghost pacer, export, and OpenGym sync."""
 
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 import logging
 import secrets
 import threading
@@ -18,6 +19,261 @@ from .opengym import sync_workout_to_opengym
 from .s4 import S4RawState, S4Reader
 
 logger = logging.getLogger("openrow.workout")
+
+
+def compute_500m_splits(
+    samples: list[dict[str, Any]],
+    current_elapsed_s: float | None = None,
+    current_distance_m: float | None = None,
+    current_strokes: int | None = None,
+    current_split_500m_s: float = 0.0,
+    is_active: bool = False,
+) -> list[dict[str, Any]]:
+    """Compute completed 500m splits plus an optional in-progress partial split."""
+    if not samples:
+        if is_active and current_distance_m and current_distance_m >= 5.0 and (current_elapsed_s or 0.0) > 1.0:
+            seg_dist = float(current_distance_m)
+            seg_dur = float(current_elapsed_s or 0.0)
+            pace = round(500.0 / (seg_dist / seg_dur), 1) if seg_dist > 10.0 and seg_dur > 2.0 else current_split_500m_s
+            return [
+                {
+                    "split_num": 1,
+                    "start_m": 0,
+                    "end_m": round(seg_dist, 1),
+                    "distance_m": round(seg_dist, 1),
+                    "duration_s": round(seg_dur, 1),
+                    "pace_500m_s": pace,
+                    "avg_watts": round(2.80 * ((seg_dist / seg_dur) ** 3), 1) if seg_dur > 0 else 0.0,
+                    "avg_spm": 0.0,
+                    "strokes": int(current_strokes or 0),
+                    "avg_hr": 0.0,
+                    "in_progress": True,
+                }
+            ]
+        return []
+
+    # Build monotonic anchor points starting from first sample (or 0 if session began at 0)
+    first = samples[0]
+    first_dist = float(first.get("distance_m", 0.0) or 0.0)
+    first_el = float(first.get("elapsed_s", 0.0) or 0.0)
+    first_str = int(first.get("strokes", 0) or 0)
+
+    # Determine starting 500m bracket (handles mid-row adopted sessions cleanly)
+    if first_dist < 50.0:
+        start_bracket = 0
+        prev_t = 0.0
+        prev_str = 0
+    else:
+        # Adopted mid-row: start full split tracking at the next 500m boundary
+        start_bracket = int(first_dist // 500) + 1
+        prev_t = first_el
+        prev_str = first_str
+
+    splits: list[dict[str, Any]] = []
+
+    def _interp_crossing(target_m: float, idx_hi: int) -> tuple[float, int]:
+        s_hi = samples[idx_hi]
+        d_hi = float(s_hi.get("distance_m", 0.0) or 0.0)
+        t_hi = float(s_hi.get("elapsed_s", 0.0) or 0.0)
+        str_hi = int(s_hi.get("strokes", 0) or 0)
+        if idx_hi == 0:
+            if d_hi > 0 and target_m < d_hi:
+                frac = target_m / d_hi
+                return t_hi * frac, int(round(str_hi * frac))
+            return t_hi, str_hi
+        s_lo = samples[idx_hi - 1]
+        d_lo = float(s_lo.get("distance_m", 0.0) or 0.0)
+        t_lo = float(s_lo.get("elapsed_s", 0.0) or 0.0)
+        str_lo = int(s_lo.get("strokes", 0) or 0)
+        span = d_hi - d_lo
+        if span <= 0.001:
+            return t_hi, str_hi
+        frac = max(0.0, min(1.0, (target_m - d_lo) / span))
+        return t_lo + frac * (t_hi - t_lo), int(round(str_lo + frac * (str_hi - str_lo)))
+
+    def _segment_stats(start_m: float, end_m: float, dur_s: float) -> tuple[float, float, float]:
+        seg = [s for s in samples if start_m <= float(s.get("distance_m", 0.0) or 0.0) <= end_m]
+        ws = [float(s["watts"]) for s in seg if float(s.get("watts", 0.0) or 0.0) > 0]
+        spms = [float(s["stroke_rate"]) for s in seg if float(s.get("stroke_rate", 0.0) or 0.0) > 0]
+        hrs = [float(s["heart_rate"]) for s in seg if float(s.get("heart_rate", 0.0) or 0.0) > 0]
+        seg_dist = max(0.0, end_m - start_m)
+        avg_w = round(sum(ws) / len(ws), 1) if ws else (
+            round(2.80 * ((seg_dist / dur_s) ** 3), 1) if dur_s > 0.5 and seg_dist > 0 else 0.0
+        )
+        avg_spm = round(sum(spms) / len(spms), 1) if spms else 0.0
+        avg_hr = round(sum(hrs) / len(hrs), 1) if hrs else 0.0
+        return avg_w, avg_spm, avg_hr
+
+    # If mid-row adoption started inside a bracket, anchor at start_bracket * 500 when crossed
+    next_boundary_idx = start_bracket + 1
+    if start_bracket > 0:
+        anchor_m = start_bracket * 500.0
+        anchor_i = next((i for i, s in enumerate(samples) if float(s.get("distance_m", 0.0) or 0.0) >= anchor_m), None)
+        if anchor_i is not None:
+            prev_t, prev_str = _interp_crossing(anchor_m, anchor_i)
+        else:
+            # Haven't crossed the next 500m mark yet — report partial segment since capture start
+            last = samples[-1]
+            cur_d = float(current_distance_m if current_distance_m is not None else last.get("distance_m", 0.0))
+            cur_t = float(current_elapsed_s if current_elapsed_s is not None else last.get("elapsed_s", 0.0))
+            cur_s = int(current_strokes if current_strokes is not None else last.get("strokes", 0))
+            seg_d = max(0.0, cur_d - first_dist)
+            seg_t = max(0.1, cur_t - first_el)
+            if seg_d >= 5.0:
+                avg_w, avg_spm, avg_hr = _segment_stats(first_dist, cur_d, seg_t)
+                pace = round(500.0 / (seg_d / seg_t), 1) if seg_d > 10.0 and seg_t > 2.0 else current_split_500m_s
+                splits.append(
+                    {
+                        "split_num": start_bracket,
+                        "start_m": round(first_dist, 1),
+                        "end_m": round(cur_d, 1),
+                        "distance_m": round(seg_d, 1),
+                        "duration_s": round(seg_t, 1),
+                        "pace_500m_s": pace,
+                        "avg_watts": avg_w,
+                        "avg_spm": avg_spm,
+                        "strokes": max(0, cur_s - first_str),
+                        "avg_hr": avg_hr,
+                        "in_progress": True,
+                    }
+                )
+            return splits
+
+    # Walk samples and emit completed 500m splits
+    last_boundary_m = start_bracket * 500.0
+    for idx, s in enumerate(samples):
+        d = float(s.get("distance_m", 0.0) or 0.0)
+        while d >= next_boundary_idx * 500.0:
+            boundary_m = next_boundary_idx * 500.0
+            cross_t, cross_str = _interp_crossing(boundary_m, idx)
+            dur_s = max(0.1, cross_t - prev_t)
+            avg_w, avg_spm, avg_hr = _segment_stats(last_boundary_m, boundary_m, dur_s)
+            splits.append(
+                {
+                    "split_num": next_boundary_idx,
+                    "start_m": int(last_boundary_m),
+                    "end_m": int(boundary_m),
+                    "distance_m": 500.0,
+                    "duration_s": round(dur_s, 1),
+                    "pace_500m_s": round(dur_s, 1),
+                    "avg_watts": avg_w,
+                    "avg_spm": avg_spm,
+                    "strokes": max(0, cross_str - prev_str),
+                    "avg_hr": avg_hr,
+                    "in_progress": False,
+                }
+            )
+            prev_t = cross_t
+            prev_str = cross_str
+            last_boundary_m = boundary_m
+            next_boundary_idx += 1
+
+    # Add trailing partial split (in-progress during live row, or final partial split for saved workout)
+    last = samples[-1]
+    end_dist = float(current_distance_m if current_distance_m is not None else last.get("distance_m", 0.0))
+    end_t = float(current_elapsed_s if current_elapsed_s is not None else last.get("elapsed_s", 0.0))
+    end_str = int(current_strokes if current_strokes is not None else last.get("strokes", 0))
+    rem_dist = end_dist - last_boundary_m
+    rem_dur = max(0.0, end_t - prev_t)
+    if rem_dist >= (5.0 if is_active else 20.0) and rem_dur >= 1.0:
+        avg_w, avg_spm, avg_hr = _segment_stats(last_boundary_m, end_dist, rem_dur)
+        pace = round(500.0 / (rem_dist / rem_dur), 1) if rem_dist > 10.0 and rem_dur > 2.0 else current_split_500m_s
+        splits.append(
+            {
+                "split_num": next_boundary_idx,
+                "start_m": int(last_boundary_m),
+                "end_m": round(end_dist, 1),
+                "distance_m": round(rem_dist, 1),
+                "duration_s": round(rem_dur, 1),
+                "pace_500m_s": pace,
+                "avg_watts": avg_w,
+                "avg_spm": avg_spm,
+                "strokes": max(0, end_str - prev_str),
+                "avg_hr": avg_hr,
+                "in_progress": bool(is_active),
+            }
+        )
+
+    return splits
+
+
+def compute_projections(
+    distance_m: float,
+    elapsed_s: float,
+    cur_speed_mps: float,
+    avg_speed_mps: float,
+) -> dict[str, Any]:
+    """Compute live /2km pace and projected 2k / 5k finish times at current & average pace."""
+    split_2k = round(2000.0 / cur_speed_mps, 1) if cur_speed_mps > 0.15 else 0.0
+    avg_split_2k = round(2000.0 / avg_speed_mps, 1) if avg_speed_mps > 0.15 else 0.0
+
+    def _eta(target_m: float, speed_mps: float) -> float:
+        if distance_m >= target_m:
+            return 0.0
+        if speed_mps <= 0.15:
+            return 0.0
+        rem = target_m - distance_m
+        return round(elapsed_s + (rem / speed_mps), 1)
+
+    return {
+        "split_2000m_s": split_2k,
+        "avg_split_2000m_s": avg_split_2k,
+        "rem_2k_m": round(max(0.0, 2000.0 - distance_m), 1),
+        "rem_5k_m": round(max(0.0, 5000.0 - distance_m), 1),
+        "completed_2k": distance_m >= 2000.0,
+        "completed_5k": distance_m >= 5000.0,
+        "eta_2k_avg_s": _eta(2000.0, avg_speed_mps),
+        "eta_2k_cur_s": _eta(2000.0, cur_speed_mps),
+        "eta_5k_avg_s": _eta(5000.0, avg_speed_mps),
+        "eta_5k_cur_s": _eta(5000.0, cur_speed_mps),
+    }
+
+
+def _interpolate_ghost_at(
+    times: list[float],
+    samples: list[dict[str, Any]],
+    avg_speed_mps: float,
+    avg_watts: float,
+    avg_split_500m_s: float,
+    elapsed_s: float,
+) -> tuple[float, float, float, bool]:
+    """Return (distance_m, watts, split_500m_s, extrapolated) for a ghost workout at elapsed_s."""
+    if elapsed_s <= 0.0:
+        return 0.0, avg_watts, avg_split_500m_s, False
+    if not samples or not times:
+        return round(avg_speed_mps * elapsed_s, 1), avg_watts, avg_split_500m_s, True
+
+    if elapsed_s <= times[0]:
+        s0 = samples[0]
+        frac = (elapsed_s / times[0]) if times[0] > 0 else 1.0
+        return (
+            round(float(s0["distance_m"]) * frac, 1),
+            float(s0.get("watts") or avg_watts),
+            float(s0.get("split_500m_s") or avg_split_500m_s),
+            False,
+        )
+
+    if elapsed_s >= times[-1]:
+        last = samples[-1]
+        extra_t = elapsed_s - times[-1]
+        dist = float(last["distance_m"]) + avg_speed_mps * extra_t
+        return round(dist, 1), avg_watts, avg_split_500m_s, extra_t > 1.0
+
+    idx = bisect_right(times, elapsed_s)
+    idx = max(1, min(idx, len(samples) - 1))
+    s_lo = samples[idx - 1]
+    s_hi = samples[idx]
+    t_lo = times[idx - 1]
+    t_hi = times[idx]
+    span = t_hi - t_lo
+    frac = ((elapsed_s - t_lo) / span) if span > 0.001 else 0.0
+
+    dist = float(s_lo["distance_m"]) + frac * (float(s_hi["distance_m"]) - float(s_lo["distance_m"]))
+    watts = float(s_lo["watts"]) + frac * (float(s_hi["watts"]) - float(s_lo["watts"]))
+    split_lo = float(s_lo.get("split_500m_s") or avg_split_500m_s)
+    split_hi = float(s_hi.get("split_500m_s") or avg_split_500m_s)
+    split = split_lo + frac * (split_hi - split_lo)
+    return round(dist, 1), round(watts, 1), round(split, 1), False
 
 
 class WorkoutManager:
@@ -52,6 +308,14 @@ class WorkoutManager:
 
         self._last_raw = S4RawState()
         self._last_saved_workout_id: str | None = None
+
+        # Cached ghost pacer state
+        self._ghost_mode: str = self.db.get_setting("ghost_mode", "auto") or "auto"
+        self._ghost_workout: dict[str, Any] | None = None
+        self._ghost_samples: list[dict[str, Any]] = []
+        self._ghost_times: list[float] = []
+        self._ghost_target_split_s: float = 0.0
+        self._reload_ghost_locked()
 
         self.reader = S4Reader(
             get_preferred_port=lambda: self.db.get_effective_settings(self.cfg)["serial_port"],
@@ -101,6 +365,162 @@ class WorkoutManager:
             loop.call_soon_threadsafe(_deliver)
         except RuntimeError:
             pass
+
+    # ---------- Ghost / PB Pacer ----------
+
+    def _reload_ghost_locked(self) -> None:
+        mode = (self._ghost_mode or "auto").strip()
+        self._ghost_workout = None
+        self._ghost_samples = []
+        self._ghost_times = []
+        self._ghost_target_split_s = 0.0
+
+        if mode == "off":
+            return
+
+        if mode.startswith("target:"):
+            try:
+                split_s = float(mode.split(":", 1)[1])
+                if 75.0 <= split_s <= 600.0:
+                    self._ghost_target_split_s = round(split_s, 1)
+                    return
+            except ValueError:
+                pass
+            mode = "auto"
+
+        workout: dict[str, Any] | None = None
+        if mode == "auto":
+            workout = self.db.get_best_pace_workout()
+        else:
+            workout = self.db.get_workout(mode)
+            if workout is None:
+                # Saved workout was deleted; fall back to auto PB
+                self._ghost_mode = "auto"
+                self.db.set_setting("ghost_mode", "auto")
+                workout = self.db.get_best_pace_workout()
+
+        if workout:
+            samples = self.db.get_samples(workout["id"])
+            self._ghost_workout = workout
+            self._ghost_samples = samples
+            self._ghost_times = [float(s["elapsed_s"]) for s in samples]
+
+    def set_ghost_mode(self, mode: str) -> dict[str, Any]:
+        cleaned = (mode or "auto").strip()
+        if cleaned not in ("auto", "off") and not cleaned.startswith("target:"):
+            if not self.db.get_workout(cleaned):
+                raise ValueError("Selected ghost workout was not found.")
+        with self._lock:
+            self._ghost_mode = cleaned
+            self.db.set_setting("ghost_mode", cleaned)
+            self._reload_ghost_locked()
+            snap = self.get_snapshot()
+        self._broadcast({"type": "state", "data": snap})
+        return snap
+
+    def refresh_ghost_cache(self) -> None:
+        with self._lock:
+            self._reload_ghost_locked()
+
+    def _evaluate_ghost_locked(self, elapsed_s: float, current_distance_m: float, is_active: bool) -> dict[str, Any]:
+        mode = self._ghost_mode
+        if mode == "off":
+            return {"active": False, "mode": "off", "label": "Off"}
+
+        if self._ghost_target_split_s > 0:
+            split_s = self._ghost_target_split_s
+            speed_mps = 500.0 / split_s
+            watts = round(2.80 * (speed_mps**3), 1)
+            ghost_dist = round(speed_mps * elapsed_s, 1) if is_active else 0.0
+            delta_m = round(current_distance_m - ghost_dist, 1) if is_active else 0.0
+            delta_s = round(delta_m / speed_mps, 1) if is_active and speed_mps > 0 else 0.0
+            mins = int(split_s // 60)
+            secs = split_s - mins * 60
+            return {
+                "active": True,
+                "mode": mode,
+                "kind": "target",
+                "workout_id": "",
+                "label": f"Target {mins}:{secs:04.1f} /500m",
+                "avg_split_500m_s": split_s,
+                "avg_watts": watts,
+                "avg_speed_mps": round(speed_mps, 3),
+                "distance_m": ghost_dist,
+                "delta_m": delta_m,
+                "delta_s": delta_s,
+                "extrapolated": False,
+            }
+
+        w = self._ghost_workout
+        if not w:
+            return {
+                "active": False,
+                "mode": mode,
+                "kind": "none",
+                "label": "No saved PB yet",
+            }
+
+        avg_speed = float(w.get("avg_speed_mps") or 0.0)
+        if avg_speed <= 0.1 and float(w.get("avg_split_500m_s") or 0.0) > 0:
+            avg_speed = 500.0 / float(w["avg_split_500m_s"])
+        avg_watts = float(w.get("avg_watts") or 0.0)
+        avg_split = float(w.get("avg_split_500m_s") or 0.0)
+
+        if is_active and elapsed_s > 0:
+            g_dist, g_watts, g_split, extrap = _interpolate_ghost_at(
+                self._ghost_times,
+                self._ghost_samples,
+                avg_speed,
+                avg_watts,
+                avg_split,
+                elapsed_s,
+            )
+            delta_m = round(current_distance_m - g_dist, 1)
+            delta_s = round(delta_m / avg_speed, 1) if avg_speed > 0.1 else 0.0
+        else:
+            g_dist, g_watts, g_split, extrap = 0.0, avg_watts, avg_split, False
+            delta_m, delta_s = 0.0, 0.0
+
+        return {
+            "active": True,
+            "mode": mode,
+            "kind": "pb" if mode == "auto" else "workout",
+            "workout_id": w["id"],
+            "label": w["name"],
+            "workout_distance_m": w["distance_m"],
+            "workout_duration_s": w["duration_s"],
+            "avg_split_500m_s": avg_split,
+            "avg_watts": avg_watts,
+            "avg_speed_mps": round(avg_speed, 3),
+            "distance_m": g_dist,
+            "watts": g_watts,
+            "split_500m_s": g_split,
+            "delta_m": delta_m,
+            "delta_s": delta_s,
+            "extrapolated": extrap,
+        }
+
+    def _ghost_watts_at_locked(self, elapsed_s: float) -> float | None:
+        if self._ghost_mode == "off":
+            return None
+        if self._ghost_target_split_s > 0:
+            speed_mps = 500.0 / self._ghost_target_split_s
+            return round(2.80 * (speed_mps**3), 1)
+        w = self._ghost_workout
+        if not w:
+            return None
+        avg_speed = float(w.get("avg_speed_mps") or 0.0)
+        avg_watts = float(w.get("avg_watts") or 0.0)
+        avg_split = float(w.get("avg_split_500m_s") or 0.0)
+        _, gw, _, _ = _interpolate_ghost_at(
+            self._ghost_times,
+            self._ghost_samples,
+            avg_speed,
+            avg_watts,
+            avg_split,
+            elapsed_s,
+        )
+        return round(gw, 1)
 
     # ---------- Manual Controls ----------
 
@@ -276,8 +696,6 @@ class WorkoutManager:
 
             if self._status == "idle":
                 if is_moving:
-                    # On very first movement after server boot, if monitor already has an active
-                    # session in progress (e.g. service started mid-row), adopt monitor totals.
                     if not self._adopted_initial_session and raw.distance_m > 1.0 and raw.elapsed_s > 0:
                         self._begin_workout_locked(
                             now=now,
@@ -319,6 +737,9 @@ class WorkoutManager:
                             "strokes": self._strokes,
                             "calories_kcal": self._calories_kcal,
                             "heart_rate": raw.heart_rate,
+                            "drive_s": raw.drive_time_s,
+                            "recovery_s": raw.recovery_time_s,
+                            "kcal_hr": raw.kcal_per_hr,
                         }
                     )
 
@@ -373,6 +794,8 @@ class WorkoutManager:
         active_watts = [s["watts"] for s in samples if s["watts"] > 0]
         active_spm = [s["stroke_rate"] for s in samples if s["stroke_rate"] > 0]
         active_hr = [s["heart_rate"] for s in samples if s["heart_rate"] > 0]
+        active_drive = [s["drive_s"] for s in samples if s.get("drive_s", 0) > 0]
+        active_rec = [s["recovery_s"] for s in samples if s.get("recovery_s", 0) > 0]
 
         avg_watts = round(sum(active_watts) / len(active_watts), 1) if active_watts else (
             round(2.80 * (avg_speed_mps**3), 1) if avg_speed_mps > 0 else 0.0
@@ -384,6 +807,9 @@ class WorkoutManager:
         max_spm = float(max(active_spm)) if active_spm else avg_spm
         avg_hr = round(sum(active_hr) / len(active_hr), 1) if active_hr else 0.0
         max_hr = float(max(active_hr)) if active_hr else 0.0
+        avg_drive = round(sum(active_drive) / len(active_drive), 2) if active_drive else 0.0
+        avg_rec = round(sum(active_rec) / len(active_rec), 2) if active_rec else 0.0
+        avg_ratio = round(avg_rec / avg_drive, 2) if avg_drive >= 0.15 and avg_rec >= 0.15 else 0.0
 
         stamp = datetime.fromtimestamp(self._started_at).strftime("%Y%m%d_%H%M%S")
         workout_id = f"wr_{stamp}_{secrets.token_hex(2)}"
@@ -410,6 +836,10 @@ class WorkoutManager:
             "max_spm": max_spm,
             "avg_hr": avg_hr,
             "max_hr": max_hr,
+            "avg_drive_s": avg_drive,
+            "avg_recovery_s": avg_rec,
+            "avg_ratio": avg_ratio,
+            "tank_volume_l": self._last_raw.tank_volume_l,
             "notes": notes.strip(),
             "tcx_path": str(tcx_path),
             "fit_path": str(fit_path),
@@ -427,6 +857,7 @@ class WorkoutManager:
 
         saved = self.db.save_workout(workout_rec, samples)
         self._last_saved_workout_id = workout_id
+        self._reload_ghost_locked()
         logger.info(
             "Saved workout %s (%s): %.0fm in %.0fs (%.1fW, %.1f spm)",
             workout_id,
@@ -490,11 +921,17 @@ class WorkoutManager:
             now = time.time()
             raw = self._last_raw
             settings = self.db.get_effective_settings(self.cfg)
-            elapsed_s = max(0.0, round(now - self._started_at, 1)) if self._status == "active" and self._started_at > 0 else 0.0
-            idle_for = max(0.0, round(now - self._last_activity_ts, 1)) if self._status == "active" else 0.0
-            auto_finish_in = max(0.0, round(settings["auto_finish_idle_sec"] - idle_for, 1)) if self._status == "active" else 0.0
+            is_active = self._status == "active"
+            elapsed_s = max(0.0, round(now - self._started_at, 1)) if is_active and self._started_at > 0 else 0.0
+            idle_for = max(0.0, round(now - self._last_activity_ts, 1)) if is_active else 0.0
+            auto_finish_in = max(0.0, round(settings["auto_finish_idle_sec"] - idle_for, 1)) if is_active else 0.0
 
-            avg_speed = (self._distance_m / elapsed_s) if (self._status == "active" and elapsed_s > 1.0) else raw.avg_speed_mps
+            eff_elapsed = elapsed_s if is_active else raw.elapsed_s
+            eff_dist = self._distance_m if is_active else raw.distance_m
+            eff_strokes = self._strokes if is_active else raw.strokes
+            eff_kcal = self._calories_kcal if is_active else raw.calories_kcal
+
+            avg_speed = (eff_dist / elapsed_s) if (is_active and elapsed_s > 1.0) else raw.avg_speed_mps
             avg_split = round(500.0 / avg_speed, 1) if avg_speed > 0.15 else 0.0
 
             active_watts = [s["watts"] for s in self._samples if s["watts"] > 0]
@@ -504,8 +941,44 @@ class WorkoutManager:
             active_spm = [s["stroke_rate"] for s in self._samples if s["stroke_rate"] > 0]
             avg_spm = round(sum(active_spm) / len(active_spm), 1) if active_spm else 0.0
 
-            # Chart tail (last 300 points = 5 min rolling, or full downsampled)
+            dist_per_stroke = round(eff_dist / eff_strokes, 2) if eff_strokes > 0 else 0.0
+
+            # Live 500m splits, projections, and ghost pacer
+            splits_500m = compute_500m_splits(
+                self._samples,
+                current_elapsed_s=elapsed_s,
+                current_distance_m=self._distance_m,
+                current_strokes=self._strokes,
+                current_split_500m_s=raw.split_500m_s,
+                is_active=is_active,
+            ) if is_active else []
+
+            projections = compute_projections(
+                distance_m=eff_dist,
+                elapsed_s=eff_elapsed,
+                cur_speed_mps=raw.speed_mps,
+                avg_speed_mps=avg_speed,
+            )
+
+            ghost = self._evaluate_ghost_locked(elapsed_s, self._distance_m, is_active)
+
+            # Chart tail (last 300 points = 5 min rolling) with optional ghost watts reference
             chart_pts = self._samples[-300:]
+            has_ghost_ref = bool(ghost.get("active"))
+            chart_data = []
+            for s in chart_pts:
+                pt: dict[str, Any] = {
+                    "e": s["elapsed_s"],
+                    "w": s["watts"],
+                    "p": s["split_500m_s"],
+                    "r": s["stroke_rate"],
+                    "hr": s["heart_rate"],
+                }
+                if has_ghost_ref:
+                    gw = self._ghost_watts_at_locked(s["elapsed_s"])
+                    if gw is not None:
+                        pt["gw"] = gw
+                chart_data.append(pt)
 
             return {
                 "ts": now,
@@ -513,31 +986,36 @@ class WorkoutManager:
                 "workout": {
                     "status": self._status,
                     "started_at": self._started_at,
-                    "elapsed_s": elapsed_s if self._status == "active" else raw.elapsed_s,
-                    "distance_m": self._distance_m if self._status == "active" else raw.distance_m,
-                    "strokes": self._strokes if self._status == "active" else raw.strokes,
-                    "calories_kcal": self._calories_kcal if self._status == "active" else raw.calories_kcal,
+                    "elapsed_s": eff_elapsed,
+                    "distance_m": eff_dist,
+                    "strokes": eff_strokes,
+                    "dist_per_stroke_m": dist_per_stroke,
+                    "last_stroke_distance_m": raw.last_stroke_distance_m,
+                    "calories_kcal": eff_kcal,
+                    "kcal_per_hr": raw.kcal_per_hr,
                     "speed_mps": round(raw.speed_mps, 3),
+                    "avg_speed_mps": round(avg_speed, 3),
                     "split_500m_s": raw.split_500m_s,
                     "avg_split_500m_s": avg_split,
+                    "split_2000m_s": projections["split_2000m_s"],
+                    "avg_split_2000m_s": projections["avg_split_2000m_s"],
                     "watts": raw.watts,
                     "avg_watts": avg_watts,
                     "stroke_rate": raw.stroke_rate,
                     "avg_spm": avg_spm,
                     "heart_rate": raw.heart_rate,
+                    "drive_time_s": raw.drive_time_s,
+                    "recovery_time_s": raw.recovery_time_s,
+                    "drive_recovery_ratio": raw.drive_recovery_ratio,
+                    "drive_recovery_source": raw.drive_recovery_source,
+                    "stroke_curve": raw.stroke_curve,
                     "idle_for_s": idle_for,
                     "auto_finish_in_s": auto_finish_in,
                     "sample_count": len(self._samples),
-                    "chart": [
-                        {
-                            "e": s["elapsed_s"],
-                            "w": s["watts"],
-                            "p": s["split_500m_s"],
-                            "r": s["stroke_rate"],
-                            "hr": s["heart_rate"],
-                        }
-                        for s in chart_pts
-                    ],
+                    "splits_500m": splits_500m,
+                    "projections": projections,
+                    "ghost": ghost,
+                    "chart": chart_data,
                 },
                 "opengym": {
                     "configured": bool(settings["opengym_token"]),

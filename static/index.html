@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OpenRow — WaterRower S4 Live</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <div class="app">
@@ -18,17 +18,18 @@
             <path d="M16 4l3 0l0 3" />
           </svg>
         </div>
-        <div>
+        <div class="brand-copy">
           <div class="brand-title">OpenRow</div>
           <div class="brand-sub" id="s4-port-label">WaterRower S4</div>
         </div>
       </div>
 
       <div class="status-pills">
-        <div class="pill" id="s4-pill" title="WaterRower S4 USB status">
+        <button class="pill pill-btn" id="s4-pill" title="Inspect WaterRower S4 hardware status" aria-expanded="false" aria-controls="hw-drawer">
           <span class="dot" id="s4-dot"></span>
           <span id="s4-status-text">Connecting…</span>
-        </div>
+          <span class="pill-caret" aria-hidden="true">▾</span>
+        </button>
         <button class="pill pill-btn" id="opengym-pill" title="OpenGym integration settings">
           <span class="dot" id="og-dot"></span>
           <span id="og-status-text">OpenGym</span>
@@ -41,6 +42,36 @@
         </button>
       </div>
     </header>
+
+    <!-- Collapsible S4 Hardware Info Drawer -->
+    <section id="hw-drawer" class="card hw-drawer hidden" aria-label="WaterRower S4 Hardware Status">
+      <div class="hw-header">
+        <div class="hw-title">WaterRower S4 Device Telemetry</div>
+        <button class="btn btn-ghost btn-sm" id="btn-close-hw">Hide</button>
+      </div>
+      <div class="hw-grid">
+        <div class="hw-item">
+          <div class="metric-label">Firmware</div>
+          <div class="hw-val" id="hw-firmware">--</div>
+          <div class="hw-sub" id="hw-model">Model S4</div>
+        </div>
+        <div class="hw-item">
+          <div class="metric-label">Tank Volume</div>
+          <div class="hw-val" id="hw-tank">--</div>
+          <div class="hw-sub">S4 register 0x0A9</div>
+        </div>
+        <div class="hw-item">
+          <div class="metric-label">Battery</div>
+          <div class="hw-val" id="hw-battery">--</div>
+          <div class="hw-sub" id="hw-battery-sub">4×AA · S4 flag 0x049</div>
+        </div>
+        <div class="hw-item">
+          <div class="metric-label">Odometer &amp; Mode</div>
+          <div class="hw-val" id="hw-odometer">--</div>
+          <div class="hw-sub" id="hw-port">--</div>
+        </div>
+      </div>
+    </section>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
@@ -60,16 +91,17 @@
           </div>
         </div>
 
+        <!-- Primary Hero Metrics -->
         <div class="hero-grid">
           <div class="metric-hero">
             <div class="metric-label">SPLIT <span class="unit">/500m</span></div>
             <div class="metric-value hero-num" id="m-split">--:--</div>
-            <div class="metric-sub">Avg <span id="m-avg-split">--:--</span> /500m</div>
+            <div class="metric-sub">Avg <span id="m-avg-split">--:--</span> · /2k <span id="m-hero-2k">--:--</span></div>
           </div>
           <div class="metric-hero">
             <div class="metric-label">DISTANCE <span class="unit">m</span></div>
             <div class="metric-value hero-num" id="m-distance">0</div>
-            <div class="metric-sub"><span id="m-speed">0.00</span> m/s</div>
+            <div class="metric-sub"><span id="m-speed">0.00</span> m/s · <span id="m-hero-dps">—</span> m/str</div>
           </div>
           <div class="metric-hero">
             <div class="metric-label">TIME</div>
@@ -78,6 +110,7 @@
           </div>
         </div>
 
+        <!-- All Simultaneous S4 Metrics (8 balanced tiles: 4×2 desktop, 2×4 mobile) -->
         <div class="sub-grid">
           <div class="metric-box">
             <div class="metric-label">POWER</div>
@@ -87,7 +120,12 @@
           <div class="metric-box">
             <div class="metric-label">STROKE RATE</div>
             <div class="metric-value"><span id="m-spm">0</span> <span class="unit">spm</span></div>
-            <div class="metric-sub">Avg <span id="m-avg-spm">0</span> · <span id="m-phase">idle</span></div>
+            <div class="metric-sub">Avg <span id="m-avg-spm">0</span> · <span id="m-phase" class="phase-tag">idle</span></div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">DRIVE : REC</div>
+            <div class="metric-value" id="m-ratio">--</div>
+            <div class="metric-sub"><span id="m-drive-s">--</span> / <span id="m-rec-s">--</span></div>
           </div>
           <div class="metric-box">
             <div class="metric-label">STROKES</div>
@@ -95,27 +133,212 @@
             <div class="metric-sub" id="m-dist-per-stroke">— m/stroke</div>
           </div>
           <div class="metric-box">
-            <div class="metric-label">CALORIES</div>
+            <div class="metric-label">ENERGY</div>
             <div class="metric-value"><span id="m-kcal">0</span> <span class="unit">kcal</span></div>
-            <div class="metric-sub">S4 energy</div>
+            <div class="metric-sub"><span id="m-kcal-hr">0</span> kcal/hr</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">/2KM PROJ</div>
+            <div class="metric-value" id="m-split-2k">--:--</div>
+            <div class="metric-sub">Avg <span id="m-avg-split-2k">--:--</span></div>
           </div>
           <div class="metric-box">
             <div class="metric-label">HEART RATE</div>
             <div class="metric-value"><span id="m-hr">--</span> <span class="unit">bpm</span></div>
             <div class="metric-sub">S4 HR receiver</div>
           </div>
+          <button class="metric-box metric-box-btn" id="ghost-tile" type="button" title="Open Ghost Pacer settings">
+            <div class="metric-label">GHOST / PB</div>
+            <div class="metric-value" id="m-ghost-delta">--</div>
+            <div class="metric-sub" id="m-ghost-label">Auto PB</div>
+          </button>
         </div>
 
+        <!-- Live Telemetry Chart (with Ghost Reference Line) -->
         <div class="chart-wrap">
           <div class="chart-header">
             <span class="chart-title">Live Telemetry</span>
             <span class="chart-legend">
               <span class="leg leg-watts">Watts</span>
               <span class="leg leg-spm">SPM</span>
+              <span class="leg leg-ghost hidden" id="leg-ghost">Ghost</span>
             </span>
           </div>
           <div class="chart-stage chart-stage-live">
             <canvas id="live-chart"></canvas>
+          </div>
+        </div>
+
+        <!-- Tabbed Analytics Panels -->
+        <div class="analytics-wrap">
+          <div class="tab-bar" role="tablist" aria-label="Telemetry Analytics">
+            <button class="tab-btn active" role="tab" aria-selected="true" data-tab="mechanics">Stroke Mechanics</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="splits">500m Splits &amp; ETAs</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="ghost">Ghost Pacer</button>
+          </div>
+
+          <!-- Tab 1: Stroke Mechanics & Pulse Curve -->
+          <div class="tab-panel" id="tab-mechanics" role="tabpanel">
+            <div class="mechanics-grid">
+              <div class="mech-card">
+                <div class="mech-top">
+                  <span class="chart-title">Drive / Recovery Rhythm</span>
+                  <span class="mech-source" id="mech-source">SS/SE timing</span>
+                </div>
+                <div class="ratio-bar" aria-label="Drive to recovery proportion">
+                  <div class="ratio-drive" id="ratio-bar-drive" style="width: 33%"></div>
+                  <div class="ratio-rec" id="ratio-bar-rec" style="width: 67%"></div>
+                </div>
+                <div class="mech-stats">
+                  <div class="mech-stat">
+                    <small>Drive</small>
+                    <strong id="mech-drive">--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Recovery</small>
+                    <strong id="mech-rec">--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Ratio</small>
+                    <strong id="mech-ratio">--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Last Stroke</small>
+                    <strong id="mech-last-dps">--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Avg m/str</small>
+                    <strong id="mech-avg-dps">--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Total Strokes</small>
+                    <strong id="mech-total-strokes">0</strong>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mech-card">
+                <div class="mech-top">
+                  <span class="chart-title">Stroke Flywheel Curve</span>
+                  <span class="mech-source" id="curve-meta">P pulses (25ms)</span>
+                </div>
+                <div class="chart-stage chart-stage-stroke">
+                  <canvas id="stroke-chart"></canvas>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: 500m Splits & Projected Finish Times -->
+          <div class="tab-panel hidden" id="tab-splits" role="tabpanel">
+            <div class="eta-grid">
+              <div class="eta-card">
+                <div class="eta-head">
+                  <span class="metric-label">2,000m Projected Finish</span>
+                  <span class="eta-rem" id="eta-2k-rem">2,000 m left</span>
+                </div>
+                <div class="eta-values">
+                  <div>
+                    <small>At Avg Pace</small>
+                    <strong id="eta-2k-avg">--:--</strong>
+                  </div>
+                  <div>
+                    <small>At Cur Pace</small>
+                    <strong id="eta-2k-cur">--:--</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="eta-card">
+                <div class="eta-head">
+                  <span class="metric-label">5,000m Projected Finish</span>
+                  <span class="eta-rem" id="eta-5k-rem">5,000 m left</span>
+                </div>
+                <div class="eta-values">
+                  <div>
+                    <small>At Avg Pace</small>
+                    <strong id="eta-5k-avg">--:--</strong>
+                  </div>
+                  <div>
+                    <small>At Cur Pace</small>
+                    <strong id="eta-5k-cur">--:--</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="splits-table" aria-label="500m split breakdown">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Meters</th>
+                    <th>/500m</th>
+                    <th>Watts</th>
+                    <th>SPM</th>
+                    <th>Strokes</th>
+                  </tr>
+                </thead>
+                <tbody id="live-splits-body">
+                  <tr>
+                    <td colspan="6" class="table-empty">500m splits populate live as you row.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Tab 3: Ghost / PB Pacer -->
+          <div class="tab-panel hidden" id="tab-ghost" role="tabpanel">
+            <div class="ghost-panel">
+              <div class="ghost-controls">
+                <label class="field ghost-select-field">
+                  <span>Ghost Reference Workout / Pace</span>
+                  <select id="ghost-select">
+                    <option value="auto">Auto PB (Fastest Saved Pace)</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="ghost-readout" id="ghost-readout">
+                <div class="ghost-delta-block">
+                  <div class="metric-label">POSITION VS GHOST</div>
+                  <div class="ghost-big" id="ghost-delta-big">--</div>
+                  <div class="metric-sub" id="ghost-delta-sub">Start rowing to race your ghost</div>
+                </div>
+
+                <div class="ghost-lane-wrap">
+                  <div class="ghost-lane-labels">
+                    <span>-100m</span>
+                    <span>Even</span>
+                    <span>+100m</span>
+                  </div>
+                  <div class="ghost-lane">
+                    <div class="ghost-center-mark"></div>
+                    <div class="ghost-marker" id="ghost-marker" style="left: 50%"></div>
+                  </div>
+                </div>
+
+                <div class="ghost-meta-grid">
+                  <div class="mech-stat">
+                    <small>Target / PB</small>
+                    <strong id="ghost-name">--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Ghost /500m</small>
+                    <strong id="ghost-split">--:--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Ghost Watts</small>
+                    <strong id="ghost-watts">--</strong>
+                  </div>
+                  <div class="mech-stat">
+                    <small>Ghost Dist</small>
+                    <strong id="ghost-dist">--</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -158,6 +381,26 @@
         </div>
         <div class="chart-stage chart-stage-detail">
           <canvas id="detail-chart"></canvas>
+        </div>
+      </div>
+      <div id="detail-splits-wrap" class="detail-splits-wrap hidden">
+        <div class="chart-header" style="margin-top:12px;">
+          <span class="chart-title">500m Split Breakdown</span>
+        </div>
+        <div class="table-scroll">
+          <table class="splits-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Meters</th>
+                <th>/500m</th>
+                <th>Watts</th>
+                <th>SPM</th>
+                <th>Strokes</th>
+              </tr>
+            </thead>
+            <tbody id="detail-splits-body"></tbody>
+          </table>
         </div>
       </div>
       <div class="detail-actions" id="detail-actions"></div>
@@ -216,6 +459,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

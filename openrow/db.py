@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS workouts (
     max_spm REAL NOT NULL DEFAULT 0,
     avg_hr REAL NOT NULL DEFAULT 0,
     max_hr REAL NOT NULL DEFAULT 0,
+    avg_drive_s REAL NOT NULL DEFAULT 0,
+    avg_recovery_s REAL NOT NULL DEFAULT 0,
+    avg_ratio REAL NOT NULL DEFAULT 0,
+    tank_volume_l REAL NOT NULL DEFAULT 0,
     notes TEXT NOT NULL DEFAULT '',
     tcx_path TEXT NOT NULL DEFAULT '',
     fit_path TEXT NOT NULL DEFAULT '',
@@ -55,12 +59,28 @@ CREATE TABLE IF NOT EXISTS samples (
     strokes INTEGER NOT NULL,
     calories_kcal REAL NOT NULL,
     heart_rate INTEGER NOT NULL,
+    drive_s REAL NOT NULL DEFAULT 0,
+    recovery_s REAL NOT NULL DEFAULT 0,
+    kcal_hr REAL NOT NULL DEFAULT 0,
     FOREIGN KEY (workout_id) REFERENCES workouts(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_samples_workout ON samples(workout_id, elapsed_s);
 CREATE INDEX IF NOT EXISTS idx_workouts_started ON workouts(started_at DESC);
 """
+
+_WORKOUT_MIGRATIONS = (
+    ("avg_drive_s", "REAL NOT NULL DEFAULT 0"),
+    ("avg_recovery_s", "REAL NOT NULL DEFAULT 0"),
+    ("avg_ratio", "REAL NOT NULL DEFAULT 0"),
+    ("tank_volume_l", "REAL NOT NULL DEFAULT 0"),
+)
+
+_SAMPLE_MIGRATIONS = (
+    ("drive_s", "REAL NOT NULL DEFAULT 0"),
+    ("recovery_s", "REAL NOT NULL DEFAULT 0"),
+    ("kcal_hr", "REAL NOT NULL DEFAULT 0"),
+)
 
 
 class Database:
@@ -74,7 +94,18 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA)
+            self._migrate_locked()
             self._conn.commit()
+
+    def _migrate_locked(self) -> None:
+        w_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(workouts)").fetchall()}
+        for col, spec in _WORKOUT_MIGRATIONS:
+            if col not in w_cols:
+                self._conn.execute(f"ALTER TABLE workouts ADD COLUMN {col} {spec}")
+        s_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(samples)").fetchall()}
+        for col, spec in _SAMPLE_MIGRATIONS:
+            if col not in s_cols:
+                self._conn.execute(f"ALTER TABLE samples ADD COLUMN {col} {spec}")
 
     def close(self) -> None:
         with self._lock:
@@ -106,6 +137,7 @@ class Database:
             in ("1", "true", "yes", "on"),
             "auto_finish_idle_sec": max(15, int(rows.get("auto_finish_idle_sec", str(cfg.auto_finish_idle_sec)))),
             "min_workout_meters": max(10, int(rows.get("min_workout_meters", str(cfg.min_workout_meters)))),
+            "ghost_mode": rows.get("ghost_mode", "auto"),
         }
 
     # ---------- Workouts ----------
@@ -118,12 +150,16 @@ class Database:
                 INSERT INTO workouts (
                     id, name, started_at, ended_at, duration_s, distance_m, strokes,
                     calories_kcal, avg_speed_mps, avg_split_500m_s, avg_watts, max_watts,
-                    avg_spm, max_spm, avg_hr, max_hr, notes, tcx_path, fit_path,
+                    avg_spm, max_spm, avg_hr, max_hr,
+                    avg_drive_s, avg_recovery_s, avg_ratio, tank_volume_l,
+                    notes, tcx_path, fit_path,
                     opengym_synced, opengym_workout_id, opengym_error, created_at
                 ) VALUES (
                     :id, :name, :started_at, :ended_at, :duration_s, :distance_m, :strokes,
                     :calories_kcal, :avg_speed_mps, :avg_split_500m_s, :avg_watts, :max_watts,
-                    :avg_spm, :max_spm, :avg_hr, :max_hr, :notes, :tcx_path, :fit_path,
+                    :avg_spm, :max_spm, :avg_hr, :max_hr,
+                    :avg_drive_s, :avg_recovery_s, :avg_ratio, :tank_volume_l,
+                    :notes, :tcx_path, :fit_path,
                     :opengym_synced, :opengym_workout_id, :opengym_error, :created_at
                 )
                 """,
@@ -144,6 +180,10 @@ class Database:
                     "max_spm": workout["max_spm"],
                     "avg_hr": workout["avg_hr"],
                     "max_hr": workout["max_hr"],
+                    "avg_drive_s": workout.get("avg_drive_s", 0.0),
+                    "avg_recovery_s": workout.get("avg_recovery_s", 0.0),
+                    "avg_ratio": workout.get("avg_ratio", 0.0),
+                    "tank_volume_l": workout.get("tank_volume_l", 0.0),
                     "notes": workout.get("notes", ""),
                     "tcx_path": workout.get("tcx_path", ""),
                     "fit_path": workout.get("fit_path", ""),
@@ -158,10 +198,12 @@ class Database:
                     """
                     INSERT INTO samples (
                         workout_id, t, elapsed_s, distance_m, speed_mps, split_500m_s,
-                        watts, stroke_rate, strokes, calories_kcal, heart_rate
+                        watts, stroke_rate, strokes, calories_kcal, heart_rate,
+                        drive_s, recovery_s, kcal_hr
                     ) VALUES (
                         :workout_id, :t, :elapsed_s, :distance_m, :speed_mps, :split_500m_s,
-                        :watts, :stroke_rate, :strokes, :calories_kcal, :heart_rate
+                        :watts, :stroke_rate, :strokes, :calories_kcal, :heart_rate,
+                        :drive_s, :recovery_s, :kcal_hr
                     )
                     """,
                     [
@@ -177,6 +219,9 @@ class Database:
                             "strokes": s["strokes"],
                             "calories_kcal": s["calories_kcal"],
                             "heart_rate": s["heart_rate"],
+                            "drive_s": s.get("drive_s", 0.0),
+                            "recovery_s": s.get("recovery_s", 0.0),
+                            "kcal_hr": s.get("kcal_hr", 0.0),
                         }
                         for s in samples
                     ],
@@ -192,6 +237,30 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_best_pace_workout(self, min_distance_m: float = 200.0) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM workouts
+                WHERE avg_split_500m_s > 60 AND distance_m >= ?
+                ORDER BY avg_split_500m_s ASC
+                LIMIT 1
+                """,
+                (min_distance_m,),
+            ).fetchone()
+            if row:
+                return dict(row)
+            # Fallback to any valid saved workout
+            row = self._conn.execute(
+                """
+                SELECT * FROM workouts
+                WHERE avg_split_500m_s > 60 AND distance_m > 0
+                ORDER BY avg_split_500m_s ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            return dict(row) if row else None
+
     def get_workout(self, workout_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM workouts WHERE id = ?", (workout_id,)).fetchone()
@@ -202,7 +271,8 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT t, elapsed_s, distance_m, speed_mps, split_500m_s,
-                       watts, stroke_rate, strokes, calories_kcal, heart_rate
+                       watts, stroke_rate, strokes, calories_kcal, heart_rate,
+                       drive_s, recovery_s, kcal_hr
                 FROM samples
                 WHERE workout_id = ?
                 ORDER BY elapsed_s ASC

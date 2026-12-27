@@ -2,17 +2,36 @@
   const $ = (id) => document.getElementById(id);
 
   let latestSnapshot = null;
+  let latestWorkouts = [];
   let latestDetailSamples = null;
   let ws = null;
   let wsRetryTimer = null;
   let sse = null;
   let toastTimer = null;
 
+  const PRESET_TARGETS = [
+    { split: 110, label: "Target 1:50.0 /500m (263 W)" },
+    { split: 120, label: "Target 2:00.0 /500m (203 W)" },
+    { split: 135, label: "Target 2:15.0 /500m (142 W)" },
+    { split: 150, label: "Target 2:30.0 /500m (104 W)" },
+    { split: 165, label: "Target 2:45.0 /500m (78 W)" },
+  ];
+
   function fmtSplit(s) {
     if (!s || s <= 0 || s > 3600) return "--:--";
     const mins = Math.floor(s / 60);
     const secs = (s - mins * 60).toFixed(1).padStart(4, "0");
     return `${mins}:${secs}`;
+  }
+
+  function fmtSplitShort(s) {
+    if (!s || s <= 0 || s > 7200) return "--:--";
+    const total = Math.round(s);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const sec = total % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+    return `${m}:${String(sec).padStart(2, "0")}`;
   }
 
   function fmtDuration(sec) {
@@ -24,6 +43,23 @@
     return `${m}:${String(s).padStart(2, "0")}`;
   }
 
+  function fmtRatio(r) {
+    if (!r || r <= 0) return "--";
+    return `1:${Number(r).toFixed(1)}`;
+  }
+
+  function fmtSec(s) {
+    if (!s || s <= 0) return "--";
+    return `${Number(s).toFixed(2)}s`;
+  }
+
+  function fmtDeltaMeters(m) {
+    if (m === null || m === undefined || !Number.isFinite(Number(m))) return "--";
+    const val = Number(m);
+    const sign = val > 0.05 ? "+" : val < -0.05 ? "-" : "";
+    return `${sign}${Math.abs(val).toFixed(1)} m`;
+  }
+
   function fmtDate(ts) {
     if (!ts) return "";
     return new Date(ts * 1000).toLocaleString(undefined, {
@@ -32,6 +68,12 @@
       hour: "numeric",
       minute: "2-digit",
     });
+  }
+
+  function escapeHtml(s) {
+    return String(s || "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
   }
 
   function showToast(msg, isErr = false) {
@@ -56,15 +98,15 @@
     return body;
   }
 
-  // ---------- Live Canvas Chart ----------
+  // ---------- DPR-Safe Canvas Helper ----------
 
-  function drawChart(canvas, pts) {
-    if (!canvas) return;
+  function prepareCanvas(canvas) {
+    if (!canvas) return null;
     const host = canvas.parentElement || canvas;
     const rect = host.getBoundingClientRect();
     const w = Math.floor(rect.width);
     const h = Math.floor(rect.height);
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return null;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const pixelW = Math.max(1, Math.round(w * dpr));
@@ -75,9 +117,18 @@
     }
 
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) return null;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    return { ctx, w, h };
+  }
+
+  // ---------- Live & Detail Canvas Chart (with optional Ghost Reference Line) ----------
+
+  function drawChart(canvas, pts, ghostRef = null) {
+    const prep = prepareCanvas(canvas);
+    if (!prep) return;
+    const { ctx, w, h } = prep;
 
     const padX = 6;
     const padTop = 22;
@@ -112,12 +163,23 @@
 
     let rawMaxW = 100;
     let rawMaxR = 36;
+    let hasGhostSeries = false;
     for (let i = 0; i < pts.length; i++) {
       const pw = Math.max(0, Number(pts[i].w ?? pts[i].watts ?? 0) || 0);
       const pr = Math.max(0, Number(pts[i].r ?? pts[i].stroke_rate ?? 0) || 0);
+      const pgw = Number(pts[i].gw ?? 0) || 0;
       if (pw > rawMaxW) rawMaxW = pw;
       if (pr > rawMaxR) rawMaxR = pr;
+      if (pgw > 0) {
+        hasGhostSeries = true;
+        if (pgw > rawMaxW) rawMaxW = pgw;
+      }
     }
+    const ghostFlatW = ghostRef && ghostRef.active && ghostRef.avg_watts > 0 ? Number(ghostRef.avg_watts) : 0;
+    if (!hasGhostSeries && ghostFlatW > rawMaxW) {
+      rawMaxW = ghostFlatW;
+    }
+
     const maxW = rawMaxW * 1.1;
     const maxR = rawMaxR * 1.1;
 
@@ -141,6 +203,37 @@
     grad.addColorStop(1, "rgba(34, 211, 238, 0.02)");
     ctx.fillStyle = grad;
     ctx.fill();
+
+    // Ghost reference line (dashed lavender)
+    if (hasGhostSeries) {
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < pts.length; i++) {
+        const val = Number(pts[i].gw ?? 0) || 0;
+        if (val <= 0) continue;
+        const x = padX + (i / (pts.length - 1)) * plotW;
+        const y = padTop + plotH - (val / maxW) * plotH;
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = "rgba(167, 139, 250, 0.9)";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
+    } else if (ghostFlatW > 0) {
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      const gy = padTop + plotH - (ghostFlatW / maxW) * plotH;
+      ctx.beginPath();
+      ctx.moveTo(padX, gy);
+      ctx.lineTo(padX + plotW, gy);
+      ctx.strokeStyle = "rgba(167, 139, 250, 0.85)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Watts line
     ctx.beginPath();
@@ -190,14 +283,246 @@
     }
   }
 
+  // ---------- Per-Stroke Flywheel Pulse Sparkline ----------
+
+  function drawStrokeCurve(canvas, curve) {
+    const prep = prepareCanvas(canvas);
+    if (!prep) return;
+    const { ctx, w, h } = prep;
+
+    const padX = 6;
+    const padTop = 18;
+    const padBottom = 16;
+    const plotW = Math.max(1, w - padX * 2);
+    const plotH = Math.max(1, h - padTop - padBottom);
+
+    // Subtle baseline grid
+    ctx.strokeStyle = "rgba(142, 161, 184, 0.12)";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 2; i++) {
+      const y = Math.round(padTop + (plotH / 2) * i) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padX, y);
+      ctx.lineTo(w - padX, y);
+      ctx.stroke();
+    }
+
+    const pts = curve && Array.isArray(curve.points) ? curve.points : [];
+    if (pts.length < 3) {
+      ctx.fillStyle = "rgba(142, 161, 184, 0.55)";
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Take a stroke to plot flywheel pulse curve", w / 2, h / 2 + 4, w - 16);
+      return;
+    }
+
+    const maxT = Math.max(pts[pts.length - 1].t || 1, 200);
+    const maxV = Math.max(curve.peak_pps || 40, 40) * 1.12;
+    const seMs = Number(curve.se_ms || 0);
+
+    const xOf = (t) => padX + (Math.min(maxT, Math.max(0, t)) / maxT) * plotW;
+    const yOf = (v) => padTop + plotH - (Math.max(0, v) / maxV) * plotH;
+
+    // Drive highlight fill (up to SE or points with d=1)
+    const drivePts = pts.filter((p) => (seMs > 0 ? p.t <= seMs + 30 : p.d === 1));
+    if (drivePts.length >= 2) {
+      ctx.beginPath();
+      drivePts.forEach((p, i) => {
+        const x = xOf(p.t);
+        const y = yOf(p.v);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.lineTo(xOf(drivePts[drivePts.length - 1].t), padTop + plotH);
+      ctx.lineTo(xOf(drivePts[0].t), padTop + plotH);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
+      grad.addColorStop(0, "rgba(34, 211, 238, 0.42)");
+      grad.addColorStop(1, "rgba(34, 211, 238, 0.04)");
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+
+    // Full pulse curve stroke
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = xOf(p.t);
+      const y = yOf(p.v);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // SE (drive finish) vertical marker
+    if (seMs > 0 && seMs < maxT) {
+      const seX = Math.round(xOf(seMs)) + 0.5;
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(seX, padTop);
+      ctx.lineTo(seX, padTop + plotH);
+      ctx.strokeStyle = "rgba(52, 211, 153, 0.85)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.fillStyle = "rgba(52, 211, 153, 0.9)";
+      ctx.textAlign = seX > w * 0.72 ? "right" : "left";
+      ctx.fillText(`SE ${(seMs / 1000).toFixed(2)}s`, seX + (seX > w * 0.72 ? -4 : 4), padTop + 10);
+    }
+
+    // Top-left peak & bottom duration labels
+    ctx.font = "10px ui-monospace, monospace";
+    ctx.fillStyle = "rgba(34, 211, 238, 0.85)";
+    ctx.textAlign = "left";
+    ctx.fillText(`Peak ${Math.round(curve.peak_pps || 0)} p/s`, padX, 12);
+
+    ctx.fillStyle = "rgba(142, 161, 184, 0.65)";
+    ctx.textAlign = "left";
+    ctx.fillText("SS 0.0s", padX, h - 3);
+    ctx.textAlign = "right";
+    ctx.fillText(`${(maxT / 1000).toFixed(2)}s`, w - padX, h - 3);
+  }
+
   function redrawCharts() {
     if (latestSnapshot) {
-      drawChart($("live-chart"), latestSnapshot.workout.chart || []);
+      const w = latestSnapshot.workout;
+      drawChart($("live-chart"), w.chart || [], w.ghost);
+      drawStrokeCurve($("stroke-chart"), w.stroke_curve);
     }
     if (latestDetailSamples && !$("detail-modal").classList.contains("hidden")) {
       drawChart($("detail-chart"), latestDetailSamples);
     }
   }
+
+  // ---------- Tabs & Hardware Drawer ----------
+
+  function selectTab(tabName) {
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("hidden", panel.id !== `tab-${tabName}`);
+    });
+    try { localStorage.setItem("openrow_active_tab", tabName); } catch {}
+    requestAnimationFrame(redrawCharts);
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => selectTab(btn.dataset.tab));
+  });
+
+  const savedTab = (() => {
+    try { return localStorage.getItem("openrow_active_tab"); } catch { return null; }
+  })();
+  if (savedTab && $(`tab-${savedTab}`)) {
+    selectTab(savedTab);
+  }
+
+  function toggleHwDrawer(forceState) {
+    const drawer = $("hw-drawer");
+    const pill = $("s4-pill");
+    const open = typeof forceState === "boolean" ? forceState : drawer.classList.contains("hidden");
+    drawer.classList.toggle("hidden", !open);
+    pill.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  $("s4-pill").addEventListener("click", () => toggleHwDrawer());
+  $("btn-close-hw").addEventListener("click", () => toggleHwDrawer(false));
+  $("ghost-tile").addEventListener("click", () => selectTab("ghost"));
+
+  // ---------- Render Splits Table ----------
+
+  function renderSplitsRows(tbody, splits) {
+    if (!splits || !splits.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="table-empty">500m splits populate live as you row.</td></tr>`;
+      return;
+    }
+
+    const completed = splits.filter((s) => !s.in_progress && s.pace_500m_s > 0);
+    const bestPace = completed.length > 1
+      ? Math.min(...completed.map((s) => s.pace_500m_s))
+      : null;
+
+    tbody.innerHTML = splits.map((sp) => {
+      const isLive = Boolean(sp.in_progress);
+      const isBest = !isLive && bestPace !== null && sp.pace_500m_s === bestPace;
+      const cls = isLive ? "split-live" : (isBest ? "split-best" : "");
+      const distLabel = isLive
+        ? `${Math.round(sp.distance_m)} / 500m`
+        : `${Math.round(sp.end_m)}m`;
+      const liveBadge = isLive ? `<span class="live-chip">Live</span>` : "";
+      return `
+        <tr class="${cls}">
+          <td>${sp.split_num}${liveBadge}</td>
+          <td>${distLabel}</td>
+          <td>${fmtSplit(sp.pace_500m_s)}</td>
+          <td>${Math.round(sp.avg_watts || 0)} W</td>
+          <td>${sp.avg_spm > 0 ? Math.round(sp.avg_spm) : "--"}</td>
+          <td>${sp.strokes || 0}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  // ---------- Ghost Pacer Selector ----------
+
+  function populateGhostSelector(workouts, currentMode) {
+    const sel = $("ghost-select");
+    if (!sel) return;
+    const prevVal = currentMode || sel.value || "auto";
+
+    let html = `
+      <option value="auto">Auto PB (Fastest Saved Pace)</option>
+      <option value="off">Off</option>
+    `;
+
+    if (workouts && workouts.length) {
+      html += `<optgroup label="Saved Workouts">`;
+      for (const w of workouts) {
+        const lbl = `${w.name} — ${Math.round(w.distance_m).toLocaleString()}m · ${fmtSplit(w.avg_split_500m_s)}/500m`;
+        html += `<option value="${escapeHtml(w.id)}">${escapeHtml(lbl)}</option>`;
+      }
+      html += `</optgroup>`;
+    }
+
+    html += `<optgroup label="Virtual Target Pace">`;
+    for (const t of PRESET_TARGETS) {
+      html += `<option value="target:${t.split}">${escapeHtml(t.label)}</option>`;
+    }
+    html += `</optgroup>`;
+
+    sel.innerHTML = html;
+    if ([...sel.options].some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    } else {
+      sel.value = "auto";
+    }
+  }
+
+  async function setGhostMode(mode) {
+    try {
+      const res = await api("/api/ghost", {
+        method: "PUT",
+        body: JSON.stringify({ mode }),
+      });
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      const lbl = res.ghost && res.ghost.label ? res.ghost.label : mode;
+      showToast(`Ghost pacer: ${lbl}`);
+    } catch (err) {
+      showToast(`Ghost pacer error: ${err.message}`, true);
+    }
+  }
+
+  $("ghost-select").addEventListener("change", (e) => {
+    setGhostMode(e.target.value);
+  });
 
   // ---------- Render Live State ----------
 
@@ -211,20 +536,52 @@
     if (!snap) return;
     latestSnapshot = snap;
     const { s4, workout, opengym } = snap;
+    const proj = workout.projections || {};
+    const ghost = workout.ghost || {};
 
-    // S4 pill
+    // S4 pill & header hardware summary
     const s4Dot = $("s4-dot");
     const s4Text = $("s4-status-text");
     const portLbl = $("s4-port-label");
-    s4Dot.className = "dot " + (s4.connected ? "ok" : "err");
+    s4Dot.className = "dot " + (s4.connected ? (s4.battery_low ? "warn" : "ok") : "err");
     if (s4.connected) {
       const ver = s4.firmware ? ` v${s4.firmware}` : "";
-      s4Text.textContent = `${s4.model || "S4"}${ver} Connected`;
-      portLbl.textContent = s4.port || "WaterRower S4";
+      s4Text.textContent = `${s4.model || "S4"}${ver}`;
+      const hwBits = [];
+      if (s4.tank_volume_l > 0) hwBits.push(`${s4.tank_volume_l.toFixed(1)}L tank`);
+      if (s4.battery_status && s4.battery_status !== "Unknown") {
+        hwBits.push(s4.battery_low ? "Bat LOW" : "Bat OK");
+      }
+      if (!hwBits.length) hwBits.push(s4.port || "WaterRower S4");
+      portLbl.textContent = hwBits.join(" · ");
     } else {
       s4Text.textContent = "S4 Disconnected";
       portLbl.textContent = s4.error || "Waiting for USB…";
     }
+
+    // S4 Hardware Drawer
+    $("hw-firmware").textContent = s4.connected ? (s4.firmware ? `v${s4.firmware}` : "Connected") : "Offline";
+    $("hw-model").textContent = `WaterRower ${s4.model || "S4"}${s4.s4_workout_mode ? ` · ${s4.s4_workout_mode}` : ""}`;
+    $("hw-tank").textContent = s4.tank_volume_l > 0 ? `${s4.tank_volume_l.toFixed(1)} L` : "--";
+    const batEl = $("hw-battery");
+    batEl.className = "hw-val";
+    if (!s4.connected) {
+      batEl.textContent = "--";
+      $("hw-battery-sub").textContent = "Connect S4 over USB";
+    } else if (s4.battery_low === true) {
+      batEl.textContent = "LOW";
+      batEl.classList.add("err");
+      $("hw-battery-sub").textContent = "Replace 4×AA batteries (0x049)";
+    } else if (s4.battery_low === false) {
+      batEl.textContent = "OK (4×AA)";
+      batEl.classList.add("ok");
+      $("hw-battery-sub").textContent = "S4 low-bat flag clear (0x049)";
+    } else {
+      batEl.textContent = "Reading…";
+      $("hw-battery-sub").textContent = "S4 flag 0x049";
+    }
+    $("hw-odometer").textContent = s4.odometer_m > 0 ? `${(s4.odometer_m / 1000).toFixed(1)} km` : (s4.s4_workout_mode || "Standard");
+    $("hw-port").textContent = s4.port || s4.error || "Not detected";
 
     // OpenGym pill
     const ogDot = $("og-dot");
@@ -248,7 +605,13 @@
       } else {
         $("session-state-text").textContent = "Recording Workout";
       }
-      $("m-idle-note").textContent = `${workout.sample_count} samples recorded`;
+      if (!proj.completed_2k && proj.eta_2k_avg_s > 0) {
+        $("m-idle-note").textContent = `2k ETA ${fmtSplitShort(proj.eta_2k_avg_s)} · 5k ${fmtSplitShort(proj.eta_5k_avg_s)}`;
+      } else if (!proj.completed_5k && proj.eta_5k_avg_s > 0) {
+        $("m-idle-note").textContent = `5k ETA ${fmtSplitShort(proj.eta_5k_avg_s)} · ${workout.sample_count}s`;
+      } else {
+        $("m-idle-note").textContent = `${workout.sample_count} samples recorded`;
+      }
     } else {
       $("session-state-text").textContent = s4.connected
         ? "Ready — Pull handle to start"
@@ -260,24 +623,135 @@
       flashStroke();
     }
 
-    // Metrics
+    // Hero metrics
     $("m-split").textContent = fmtSplit(workout.split_500m_s);
     $("m-avg-split").textContent = fmtSplit(workout.avg_split_500m_s);
+    $("m-hero-2k").textContent = fmtSplitShort(workout.split_2000m_s);
     $("m-distance").textContent = Math.round(workout.distance_m || 0).toLocaleString();
     $("m-speed").textContent = (workout.speed_mps || 0).toFixed(2);
+    const dpsVal = workout.dist_per_stroke_m > 0
+      ? workout.dist_per_stroke_m.toFixed(1)
+      : (workout.strokes > 0 ? (workout.distance_m / workout.strokes).toFixed(1) : "—");
+    $("m-hero-dps").textContent = dpsVal;
     $("m-time").textContent = fmtDuration(workout.elapsed_s);
+
+    // 8 Simultaneous S4 metric tiles
     $("m-watts").textContent = Math.round(workout.watts || 0);
     $("m-avg-watts").textContent = Math.round(workout.avg_watts || 0);
     $("m-spm").textContent = workout.stroke_rate || 0;
     $("m-avg-spm").textContent = Math.round(workout.avg_spm || 0);
-    $("m-phase").textContent = s4.stroke_phase || "idle";
+    const phaseEl = $("m-phase");
+    const phase = s4.stroke_phase || "idle";
+    phaseEl.textContent = phase;
+    phaseEl.className = `phase-tag ${phase}`;
+
+    $("m-ratio").textContent = fmtRatio(workout.drive_recovery_ratio);
+    $("m-drive-s").textContent = fmtSec(workout.drive_time_s);
+    $("m-rec-s").textContent = fmtSec(workout.recovery_time_s);
+
     $("m-strokes").textContent = (workout.strokes || 0).toLocaleString();
-    const dps = workout.strokes > 0 ? (workout.distance_m / workout.strokes).toFixed(1) : "—";
-    $("m-dist-per-stroke").textContent = `${dps} m/stroke`;
+    const lastDpsNote = workout.last_stroke_distance_m > 0
+      ? `${dpsVal} m/str · last ${workout.last_stroke_distance_m.toFixed(1)}`
+      : `${dpsVal} m/stroke`;
+    $("m-dist-per-stroke").textContent = lastDpsNote;
+
     $("m-kcal").textContent = Math.round(workout.calories_kcal || 0);
+    $("m-kcal-hr").textContent = Math.round(workout.kcal_per_hr || 0).toLocaleString();
+
+    $("m-split-2k").textContent = fmtSplitShort(workout.split_2000m_s);
+    $("m-avg-split-2k").textContent = fmtSplitShort(workout.avg_split_2000m_s);
+
     $("m-hr").textContent = workout.heart_rate > 0 ? workout.heart_rate : "--";
 
-    drawChart($("live-chart"), workout.chart || []);
+    // Ghost tile + legend + Ghost tab
+    const ghostTileVal = $("m-ghost-delta");
+    ghostTileVal.className = "metric-value";
+    $("leg-ghost").classList.toggle("hidden", !ghost.active);
+    if (ghost.active && active) {
+      ghostTileVal.textContent = fmtDeltaMeters(ghost.delta_m);
+      ghostTileVal.classList.add(ghost.delta_m > 0.5 ? "delta-ahead" : (ghost.delta_m < -0.5 ? "delta-behind" : "delta-even"));
+      $("m-ghost-label").textContent = ghost.label || "Ghost";
+    } else if (ghost.active) {
+      ghostTileVal.textContent = fmtSplit(ghost.avg_split_500m_s);
+      ghostTileVal.classList.add("delta-even");
+      $("m-ghost-label").textContent = ghost.label || "Ghost ready";
+    } else {
+      ghostTileVal.textContent = ghost.mode === "off" ? "Off" : "--";
+      $("m-ghost-label").textContent = ghost.label || "Select ghost";
+    }
+
+    // Tab 1: Stroke Mechanics
+    const drv = Number(workout.drive_time_s || 0);
+    const rec = Number(workout.recovery_time_s || 0);
+    const totalCycle = drv + rec;
+    const drivePct = totalCycle > 0 ? Math.max(12, Math.min(80, (drv / totalCycle) * 100)) : 33;
+    $("ratio-bar-drive").style.width = `${drivePct.toFixed(1)}%`;
+    $("ratio-bar-rec").style.width = `${(100 - drivePct).toFixed(1)}%`;
+    $("mech-drive").textContent = fmtSec(drv);
+    $("mech-rec").textContent = fmtSec(rec);
+    $("mech-ratio").textContent = fmtRatio(workout.drive_recovery_ratio);
+    $("mech-last-dps").textContent = workout.last_stroke_distance_m > 0 ? `${workout.last_stroke_distance_m.toFixed(1)} m` : "--";
+    $("mech-avg-dps").textContent = dpsVal !== "—" ? `${dpsVal} m` : "--";
+    $("mech-total-strokes").textContent = (workout.strokes || 0).toLocaleString();
+    $("mech-source").textContent = workout.drive_recovery_source === "ss_se"
+      ? "SS/SE live events"
+      : (workout.drive_recovery_source === "s4_avg" ? "S4 avg timer" : "Waiting for stroke");
+    const curve = workout.stroke_curve;
+    $("curve-meta").textContent = curve && curve.peak_pps
+      ? `Peak ${Math.round(curve.peak_pps)} p/s · ${(curve.total_ms / 1000).toFixed(2)}s`
+      : "P pulses (25ms)";
+
+    // Tab 2: 500m Splits & Projected Finish Times
+    $("eta-2k-rem").textContent = proj.completed_2k ? "Completed ✓" : `${Math.round(proj.rem_2k_m || 2000).toLocaleString()} m left`;
+    $("eta-2k-avg").textContent = proj.completed_2k ? "Done" : fmtSplitShort(proj.eta_2k_avg_s);
+    $("eta-2k-cur").textContent = proj.completed_2k ? "Done" : fmtSplitShort(proj.eta_2k_cur_s);
+    $("eta-5k-rem").textContent = proj.completed_5k ? "Completed ✓" : `${Math.round(proj.rem_5k_m || 5000).toLocaleString()} m left`;
+    $("eta-5k-avg").textContent = proj.completed_5k ? "Done" : fmtSplitShort(proj.eta_5k_avg_s);
+    $("eta-5k-cur").textContent = proj.completed_5k ? "Done" : fmtSplitShort(proj.eta_5k_cur_s);
+    renderSplitsRows($("live-splits-body"), workout.splits_500m || []);
+
+    // Tab 3: Ghost Pacer panel
+    const sel = $("ghost-select");
+    if (ghost.mode && sel && [...sel.options].some((o) => o.value === ghost.mode)) {
+      sel.value = ghost.mode;
+    }
+    const gBig = $("ghost-delta-big");
+    gBig.className = "ghost-big";
+    if (!ghost.active) {
+      gBig.textContent = ghost.mode === "off" ? "Pacer Off" : "No Saved PB Yet";
+      $("ghost-delta-sub").textContent = ghost.mode === "off"
+        ? "Select a workout or virtual target pace above"
+        : "Finish a workout to set your PB, or choose a Virtual Target Pace above";
+      $("ghost-marker").style.left = "50%";
+      $("ghost-name").textContent = ghost.label || "--";
+      $("ghost-split").textContent = "--:--";
+      $("ghost-watts").textContent = "--";
+      $("ghost-dist").textContent = "--";
+    } else {
+      const dm = Number(ghost.delta_m || 0);
+      const ds = Number(ghost.delta_s || 0);
+      if (active) {
+        const statusWord = dm > 0.5 ? "ahead" : (dm < -0.5 ? "behind" : "even");
+        gBig.textContent = `${fmtDeltaMeters(dm)} ${statusWord}`;
+        gBig.classList.add(dm > 0.5 ? "delta-ahead" : (dm < -0.5 ? "delta-behind" : "delta-even"));
+        const timeDelta = `${ds >= 0 ? "+" : "-"}${Math.abs(ds).toFixed(1)}s`;
+        $("ghost-delta-sub").textContent = `${timeDelta} · ${ghost.extrapolated ? "extrapolated at ghost avg pace" : "live synced to ghost curve"}`;
+        const clamped = Math.max(-100, Math.min(100, dm));
+        $("ghost-marker").style.left = `${(50 + (clamped / 100) * 46).toFixed(1)}%`;
+      } else {
+        gBig.textContent = `${fmtSplit(ghost.avg_split_500m_s)} /500m`;
+        gBig.classList.add("delta-even");
+        $("ghost-delta-sub").textContent = "Pull the handle to race against this ghost";
+        $("ghost-marker").style.left = "50%";
+      }
+      $("ghost-name").textContent = ghost.label || "--";
+      $("ghost-split").textContent = fmtSplit(ghost.avg_split_500m_s);
+      $("ghost-watts").textContent = ghost.avg_watts > 0 ? `${Math.round(ghost.avg_watts)} W` : "--";
+      $("ghost-dist").textContent = active ? `${Math.round(ghost.distance_m || 0).toLocaleString()} m` : (ghost.workout_distance_m ? `${Math.round(ghost.workout_distance_m).toLocaleString()} m` : "Target");
+    }
+
+    drawChart($("live-chart"), workout.chart || [], ghost);
+    drawStrokeCurve($("stroke-chart"), curve);
   }
 
   // ---------- History ----------
@@ -285,7 +759,12 @@
   async function loadHistory() {
     try {
       const data = await api("/api/workouts");
-      renderHistory(data.workouts || []);
+      latestWorkouts = data.workouts || [];
+      renderHistory(latestWorkouts);
+      const currentMode = latestSnapshot && latestSnapshot.workout && latestSnapshot.workout.ghost
+        ? latestSnapshot.workout.ghost.mode
+        : null;
+      populateGhostSelector(latestWorkouts, currentMode);
     } catch (err) {
       console.error("Failed loading workouts", err);
     }
@@ -315,7 +794,7 @@
       row.innerHTML = `
         <div class="w-main">
           <div class="w-title">${escapeHtml(w.name)} ${syncedBadge}</div>
-          <div class="w-meta">${fmtDate(w.started_at)}${w.opengym_error && !w.opengym_synced ? ` · <span style="color:var(--amber)">Sync note: ${escapeHtml(w.opengym_error)}</span>` : ""}</div>
+          <div class="w-meta">${fmtDate(w.started_at)}${w.avg_ratio > 0 ? ` · ${fmtRatio(w.avg_ratio)}` : ""}${w.opengym_error && !w.opengym_synced ? ` · <span style="color:var(--amber)">Sync note: ${escapeHtml(w.opengym_error)}</span>` : ""}</div>
         </div>
         <div class="w-stats">
           <div class="w-stat"><small>Dist</small><span>${Math.round(w.distance_m).toLocaleString()} m</span></div>
@@ -326,6 +805,7 @@
         </div>
         <div class="w-actions">
           <button class="btn btn-outline btn-sm" data-act="detail">Details</button>
+          <button class="btn btn-outline btn-sm" data-act="ghost" title="Race against this workout as your Ghost Pacer">Ghost</button>
           <a class="btn btn-outline btn-sm" href="/api/workouts/${encodeURIComponent(w.id)}/fit" download>.fit</a>
           <a class="btn btn-outline btn-sm" href="/api/workouts/${encodeURIComponent(w.id)}/tcx" download>.tcx</a>
           ${!w.opengym_synced ? `<button class="btn btn-primary btn-sm" data-act="sync">Sync OpenGym</button>` : ""}
@@ -334,6 +814,11 @@
       `;
 
       row.querySelector('[data-act="detail"]').addEventListener("click", () => openDetail(w.id));
+      row.querySelector('[data-act="ghost"]').addEventListener("click", async () => {
+        await setGhostMode(w.id);
+        selectTab("ghost");
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
       const syncBtn = row.querySelector('[data-act="sync"]');
       if (syncBtn) {
         syncBtn.addEventListener("click", () => syncWorkout(w.id, syncBtn));
@@ -341,12 +826,6 @@
       row.querySelector('[data-act="delete"]').addEventListener("click", () => deleteWorkout(w.id, w.name));
       list.appendChild(row);
     }
-  }
-
-  function escapeHtml(s) {
-    return String(s || "").replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-    }[c]));
   }
 
   async function syncWorkout(id, btn) {
@@ -377,8 +856,11 @@
       const data = await api(`/api/workouts/${encodeURIComponent(id)}`);
       const w = data.workout;
       const samples = data.samples || [];
+      const splits = data.splits_500m || [];
       $("detail-title").textContent = w.name;
-      $("detail-date").textContent = `${fmtDate(w.started_at)} · ${w.strokes} strokes · ${Math.round(w.calories_kcal)} kcal`;
+      const dps = w.strokes > 0 ? `${(w.distance_m / w.strokes).toFixed(1)} m/stroke` : "";
+      const ratioTxt = w.avg_ratio > 0 ? ` · ${fmtRatio(w.avg_ratio)}` : "";
+      $("detail-date").textContent = `${fmtDate(w.started_at)} · ${w.strokes} strokes${dps ? ` (${dps})` : ""} · ${Math.round(w.calories_kcal)} kcal${ratioTxt}`;
 
       $("detail-stats").innerHTML = `
         <div class="metric-box"><div class="metric-label">Distance</div><div class="metric-value">${Math.round(w.distance_m).toLocaleString()} <span class="unit">m</span></div></div>
@@ -387,13 +869,28 @@
         <div class="metric-box"><div class="metric-label">Avg / Max W</div><div class="metric-value">${Math.round(w.avg_watts)} <span class="unit">/ ${Math.round(w.max_watts)}</span></div></div>
       `;
 
+      const splitsWrap = $("detail-splits-wrap");
+      if (splits.length) {
+        splitsWrap.classList.remove("hidden");
+        renderSplitsRows($("detail-splits-body"), splits);
+      } else {
+        splitsWrap.classList.add("hidden");
+      }
+
       $("detail-actions").innerHTML = `
-        <a class="btn btn-outline" href="/api/workouts/${encodeURIComponent(w.id)}/fit" download>Download .FIT (Strava / Garmin)</a>
+        <button class="btn btn-outline" id="detail-ghost-btn">Race as Ghost</button>
+        <a class="btn btn-outline" href="/api/workouts/${encodeURIComponent(w.id)}/fit" download>Download .FIT</a>
         <a class="btn btn-outline" href="/api/workouts/${encodeURIComponent(w.id)}/tcx" download>Download .TCX</a>
         ${!w.opengym_synced
           ? `<button class="btn btn-primary" id="detail-sync-btn">Sync to OpenGym</button>`
           : `<span class="badge-synced" style="padding:8px 12px">✓ Synced to OpenGym</span>`}
       `;
+      $("detail-ghost-btn").addEventListener("click", async () => {
+        await setGhostMode(w.id);
+        closeModal("detail-modal");
+        selectTab("ghost");
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
       const dSync = $("detail-sync-btn");
       if (dSync) {
         dSync.addEventListener("click", async () => {
@@ -611,6 +1108,7 @@
   window.addEventListener("orientationchange", () => setTimeout(redrawCharts, 120));
 
   // Boot
+  populateGhostSelector([], "auto");
   api("/api/status").then((snap) => renderSnapshot(snap)).catch(() => {});
   loadHistory();
   connectWS();

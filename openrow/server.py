@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from .config import AppConfig, PROJECT_DIR, ensure_dirs
 from .db import Database
 from .opengym import test_opengym_connection
-from .workout_manager import WorkoutManager
+from .workout_manager import WorkoutManager, compute_500m_splits
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,7 +46,7 @@ async def lifespan(_app: FastAPI):
         logger.info("OpenRow stopped")
 
 
-app = FastAPI(title="OpenRow", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="OpenRow", version="0.2.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -58,6 +58,10 @@ class SaveWorkoutBody(BaseModel):
 class UpdateWorkoutBody(BaseModel):
     name: str | None = None
     notes: str | None = None
+
+
+class GhostBody(BaseModel):
+    mode: str = "auto"
 
 
 class SettingsBody(BaseModel):
@@ -87,6 +91,8 @@ async def health() -> dict[str, Any]:
         "s4_connected": snap["s4"]["connected"],
         "s4_port": snap["s4"]["port"],
         "s4_firmware": snap["s4"]["firmware"],
+        "s4_tank_volume_l": snap["s4"]["tank_volume_l"],
+        "s4_battery_status": snap["s4"]["battery_status"],
         "workout_status": snap["workout"]["status"],
     }
 
@@ -165,6 +171,24 @@ async def reset_s4() -> dict[str, Any]:
     return {"ok": True, **manager.reset_s4()}
 
 
+# ---------- Ghost / PB Pacer ----------
+
+
+@app.get("/api/ghost")
+async def get_ghost() -> dict[str, Any]:
+    snap = manager.get_snapshot()
+    return {"ghost": snap["workout"]["ghost"]}
+
+
+@app.put("/api/ghost")
+async def set_ghost(body: GhostBody) -> dict[str, Any]:
+    try:
+        snap = manager.set_ghost_mode(body.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"ok": True, "ghost": snap["workout"]["ghost"], "snapshot": snap}
+
+
 # ---------- Workout History & Exports ----------
 
 
@@ -178,7 +202,16 @@ async def get_workout(workout_id: str) -> dict[str, Any]:
     w = db.get_workout(workout_id)
     if not w:
         raise HTTPException(status_code=404, detail="Workout not found")
-    return {"workout": w, "samples": db.get_samples(workout_id)}
+    samples = db.get_samples(workout_id)
+    splits_500m = compute_500m_splits(
+        samples,
+        current_elapsed_s=w["duration_s"],
+        current_distance_m=w["distance_m"],
+        current_strokes=w["strokes"],
+        current_split_500m_s=w["avg_split_500m_s"],
+        is_active=False,
+    )
+    return {"workout": w, "samples": samples, "splits_500m": splits_500m}
 
 
 @app.patch("/api/workouts/{workout_id}")
@@ -191,6 +224,7 @@ async def update_workout(workout_id: str, body: UpdateWorkoutBody) -> dict[str, 
     updated = db.update_workout(workout_id, **fields)
     if not updated:
         raise HTTPException(status_code=404, detail="Workout not found")
+    manager.refresh_ghost_cache()
     return {"workout": updated}
 
 
@@ -206,6 +240,7 @@ async def delete_workout(workout_id: str) -> dict[str, Any]:
                 Path(p).unlink(missing_ok=True)
             except Exception:
                 pass
+    manager.refresh_ghost_cache()
     return {"ok": True, "deleted_id": workout_id}
 
 
@@ -263,6 +298,7 @@ async def get_settings() -> dict[str, Any]:
         "opengym_auto_sync": s["opengym_auto_sync"],
         "auto_finish_idle_sec": s["auto_finish_idle_sec"],
         "min_workout_meters": s["min_workout_meters"],
+        "ghost_mode": s["ghost_mode"],
     }
 
 
