@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from .config import AppConfig, PROJECT_DIR, ensure_dirs
 from .db import Database
 from .opengym import test_opengym_connection
+from .s4 import STANDARD_TANK_VOLUME_L, clamp_tank_volume_l, tank_calibration_factor
 from .workout_manager import WorkoutManager, compute_500m_splits
 
 logging.basicConfig(
@@ -71,6 +72,7 @@ class SettingsBody(BaseModel):
     opengym_auto_sync: bool | None = None
     auto_finish_idle_sec: int | None = None
     min_workout_meters: int | None = None
+    tank_water_level_l: float | None = None
 
 
 class TestOpenGymBody(BaseModel):
@@ -92,6 +94,8 @@ async def health() -> dict[str, Any]:
         "s4_port": snap["s4"]["port"],
         "s4_firmware": snap["s4"]["firmware"],
         "s4_tank_volume_l": snap["s4"]["tank_volume_l"],
+        "tank_water_level_l": snap["s4"]["configured_tank_volume_l"],
+        "watt_calibration_factor": snap["s4"]["watt_calibration_factor"],
         "s4_battery_status": snap["s4"]["battery_status"],
         "workout_status": snap["workout"]["status"],
     }
@@ -210,6 +214,7 @@ async def get_workout(workout_id: str) -> dict[str, Any]:
         current_strokes=w["strokes"],
         current_split_500m_s=w["avg_split_500m_s"],
         is_active=False,
+        tank_volume_l=w.get("tank_volume_l") or db.get_effective_settings(cfg)["tank_water_level_l"],
     )
     return {"workout": w, "samples": samples, "splits_500m": splits_500m}
 
@@ -290,6 +295,7 @@ def _mask_token(tok: str) -> str:
 @app.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
     s = db.get_effective_settings(cfg)
+    tank_l = s["tank_water_level_l"]
     return {
         "serial_port": s["serial_port"],
         "opengym_url": s["opengym_url"],
@@ -298,6 +304,9 @@ async def get_settings() -> dict[str, Any]:
         "opengym_auto_sync": s["opengym_auto_sync"],
         "auto_finish_idle_sec": s["auto_finish_idle_sec"],
         "min_workout_meters": s["min_workout_meters"],
+        "tank_water_level_l": tank_l,
+        "standard_tank_volume_l": STANDARD_TANK_VOLUME_L,
+        "watt_calibration_factor": round(tank_calibration_factor(tank_l, STANDARD_TANK_VOLUME_L), 4),
         "ghost_mode": s["ghost_mode"],
     }
 
@@ -321,6 +330,9 @@ async def save_settings(body: SettingsBody) -> dict[str, Any]:
         db.set_setting("auto_finish_idle_sec", str(max(15, min(1800, body.auto_finish_idle_sec))))
     if body.min_workout_meters is not None:
         db.set_setting("min_workout_meters", str(max(10, min(5000, body.min_workout_meters))))
+    if body.tank_water_level_l is not None:
+        db.set_setting("tank_water_level_l", str(clamp_tank_volume_l(body.tank_water_level_l)))
+    manager.notify_settings_changed()
     return await get_settings()
 
 

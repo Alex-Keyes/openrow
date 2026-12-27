@@ -4,18 +4,31 @@
   let latestSnapshot = null;
   let latestWorkouts = [];
   let latestDetailSamples = null;
+  let activeTankLevelL = 18.0;
+  let viewMode = "detailed";
+  let wakeLock = null;
   let ws = null;
   let wsRetryTimer = null;
   let sse = null;
   let toastTimer = null;
 
-  const PRESET_TARGETS = [
-    { split: 110, label: "Target 1:50.0 /500m (263 W)" },
-    { split: 120, label: "Target 2:00.0 /500m (203 W)" },
-    { split: 135, label: "Target 2:15.0 /500m (142 W)" },
-    { split: 150, label: "Target 2:30.0 /500m (104 W)" },
-    { split: 165, label: "Target 2:45.0 /500m (78 W)" },
-  ];
+  const STANDARD_TANK_L = 17.0;
+  const BASE_POWER_COEFF = 2.80;
+  const PRESET_TARGET_SPLITS = [110, 120, 135, 150, 165];
+
+  function splitToWatts(splitSec, tankL = activeTankLevelL) {
+    if (!splitSec || splitSec <= 0) return 0;
+    const v = 500.0 / splitSec;
+    const factor = (tankL > 0 ? tankL : 18.0) / STANDARD_TANK_L;
+    return Math.round(BASE_POWER_COEFF * factor * v * v * v);
+  }
+
+  function getPresetTargets(tankL = activeTankLevelL) {
+    return PRESET_TARGET_SPLITS.map((split) => ({
+      split,
+      label: `Target ${fmtSplit(split)} /500m (${splitToWatts(split, tankL)} W)`,
+    }));
+  }
 
   function fmtSplit(s) {
     if (!s || s <= 0 || s > 3600) return "--:--";
@@ -390,6 +403,7 @@
   }
 
   function redrawCharts() {
+    if (viewMode === "rower") return;
     if (latestSnapshot) {
       const w = latestSnapshot.workout;
       drawChart($("live-chart"), w.chart || [], w.ghost);
@@ -398,6 +412,75 @@
     if (latestDetailSamples && !$("detail-modal").classList.contains("hidden")) {
       drawChart($("detail-chart"), latestDetailSamples);
     }
+  }
+
+  // ---------- View Mode ("On the Rower" vs "Detailed") ----------
+
+  async function syncWakeLock(wantLock) {
+    if (!("wakeLock" in navigator) || !navigator.wakeLock) return;
+    try {
+      if (wantLock && !wakeLock && document.visibilityState === "visible") {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => { wakeLock = null; });
+      } else if (!wantLock && wakeLock) {
+        const wl = wakeLock;
+        wakeLock = null;
+        await wl.release();
+      }
+    } catch {
+      // Ignore if unsupported or denied on non-HTTPS origins
+    }
+  }
+
+  function applyViewMode(mode, persist = true) {
+    const next = mode === "rower" ? "rower" : "detailed";
+    viewMode = next;
+    const isRower = next === "rower";
+
+    document.body.classList.toggle("view-rower", isRower);
+    $("rower-view").classList.toggle("hidden", !isRower);
+    $("detailed-view").classList.toggle("hidden", isRower);
+
+    const btnRower = $("btn-view-rower");
+    const btnDetailed = $("btn-view-detailed");
+    if (btnRower && btnDetailed) {
+      btnRower.classList.toggle("active", isRower);
+      btnRower.setAttribute("aria-pressed", isRower ? "true" : "false");
+      btnDetailed.classList.toggle("active", !isRower);
+      btnDetailed.setAttribute("aria-pressed", !isRower ? "true" : "false");
+    }
+
+    if (persist) {
+      try { localStorage.setItem("openrow_view_mode", next); } catch {}
+    }
+
+    syncWakeLock(isRower);
+
+    if (!isRower) {
+      requestAnimationFrame(() => redrawCharts());
+    }
+  }
+
+  document.querySelectorAll(".view-toggle-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyViewMode(btn.dataset.view, true));
+  });
+  $("rv-btn-detailed").addEventListener("click", () => applyViewMode("detailed", true));
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && viewMode === "rower") {
+      syncWakeLock(true);
+    }
+  });
+
+  const initialViewMode = (() => {
+    try {
+      const q = new URLSearchParams(location.search).get("view");
+      if (q === "rower" || q === "detailed") return q;
+    } catch {}
+    try { return localStorage.getItem("openrow_view_mode"); } catch { return null; }
+  })();
+  if (initialViewMode === "rower" || initialViewMode === "detailed") {
+    applyViewMode(initialViewMode, false);
   }
 
   // ---------- Tabs & Hardware Drawer ----------
@@ -493,7 +576,7 @@
     }
 
     html += `<optgroup label="Virtual Target Pace">`;
-    for (const t of PRESET_TARGETS) {
+    for (const t of getPresetTargets(activeTankLevelL)) {
       html += `<option value="target:${t.split}">${escapeHtml(t.label)}</option>`;
     }
     html += `</optgroup>`;
@@ -528,8 +611,104 @@
 
   function flashStroke() {
     const ring = $("stroke-ring");
-    ring.classList.add("stroke-flash");
-    setTimeout(() => ring.classList.remove("stroke-flash"), 190);
+    if (ring) {
+      ring.classList.add("stroke-flash");
+      setTimeout(() => ring.classList.remove("stroke-flash"), 190);
+    }
+    const rvRing = $("rv-stroke-ring");
+    const rvSplitCard = $("rv-split-card");
+    if (rvRing) {
+      rvRing.classList.add("stroke-flash");
+      setTimeout(() => rvRing.classList.remove("stroke-flash"), 190);
+    }
+    if (rvSplitCard) {
+      rvSplitCard.classList.add("stroke-flash");
+      setTimeout(() => rvSplitCard.classList.remove("stroke-flash"), 220);
+    }
+  }
+
+  function renderRowerView(s4, workout, proj, ghost, dpsVal) {
+    const active = workout.status === "active";
+    const rvRing = $("rv-stroke-ring");
+    const rvState = $("rv-state-text");
+    rvRing.classList.toggle("active", active);
+    rvState.className = "rv-state";
+
+    if (!s4.connected) {
+      rvState.textContent = "S4 OFFLINE";
+      rvState.classList.add("offline");
+    } else if (active) {
+      rvState.classList.add("active");
+      rvState.textContent = workout.idle_for_s > 6
+        ? `PAUSED · SAVE ${Math.ceil(workout.auto_finish_in_s)}S`
+        : "LIVE";
+    } else {
+      rvState.textContent = "READY";
+    }
+
+    const calL = Number(s4.configured_tank_volume_l || activeTankLevelL || 18.0);
+    const calLabel = Number.isInteger(calL) ? `${calL}L` : `${calL.toFixed(1)}L`;
+    $("rv-tank-badge").textContent = calLabel;
+
+    $("rv-btn-start").classList.toggle("hidden", active);
+    $("rv-btn-save").classList.toggle("hidden", !active);
+
+    // Hero & quad metrics
+    $("rv-split").textContent = fmtSplit(workout.split_500m_s);
+    $("rv-avg-split").textContent = fmtSplit(workout.avg_split_500m_s);
+    $("rv-watts").textContent = Math.round(workout.watts || 0);
+    $("rv-avg-watts").textContent = Math.round(workout.avg_watts || 0);
+    $("rv-spm").textContent = workout.stroke_rate || 0;
+    $("rv-avg-spm").textContent = Math.round(workout.avg_spm || 0);
+    const phase = (s4.stroke_phase || "idle").toUpperCase();
+    $("rv-phase").textContent = phase;
+    $("rv-distance").textContent = Math.round(workout.distance_m || 0).toLocaleString();
+    $("rv-dps").textContent = dpsVal !== "—" ? dpsVal : "--";
+    $("rv-time").textContent = fmtDuration(workout.elapsed_s);
+
+    if (active && !proj.completed_2k && proj.eta_2k_avg_s > 0) {
+      $("rv-time-sub").textContent = `2K ETA ${fmtSplitShort(proj.eta_2k_avg_s)}`;
+    } else if (active && !proj.completed_5k && proj.eta_5k_avg_s > 0) {
+      $("rv-time-sub").textContent = `5K ETA ${fmtSplitShort(proj.eta_5k_avg_s)}`;
+    } else {
+      $("rv-time-sub").textContent = active ? `${Math.round(workout.calories_kcal || 0)} KCAL` : "AUTO-DETECT";
+    }
+
+    // Compact bottom strip: Drive:Recovery, HR, Ghost delta, Strokes
+    $("rv-ratio").textContent = fmtRatio(workout.drive_recovery_ratio);
+    $("rv-ratio-times").textContent = workout.drive_time_s > 0 && workout.recovery_time_s > 0
+      ? `${workout.drive_time_s.toFixed(2)}/${workout.recovery_time_s.toFixed(2)}s`
+      : "";
+
+    const rvHr = $("rv-hr");
+    if (workout.heart_rate > 0) {
+      rvHr.textContent = String(workout.heart_rate);
+      rvHr.classList.add("hr-live");
+    } else {
+      rvHr.textContent = "--";
+      rvHr.classList.remove("hr-live");
+    }
+
+    const ghostStrip = $("rv-strip-ghost");
+    const rvGhost = $("rv-ghost");
+    rvGhost.className = "rv-strip-v";
+    if (ghost && ghost.active) {
+      ghostStrip.classList.remove("hidden");
+      if (active) {
+        rvGhost.textContent = fmtDeltaMeters(ghost.delta_m);
+        rvGhost.classList.add(ghost.delta_m > 0.5 ? "delta-ahead" : (ghost.delta_m < -0.5 ? "delta-behind" : "delta-even"));
+        const ds = Number(ghost.delta_s || 0);
+        $("rv-ghost-sub").textContent = `${ds >= 0 ? "+" : "-"}${Math.abs(ds).toFixed(1)}s`;
+      } else {
+        rvGhost.textContent = fmtSplit(ghost.avg_split_500m_s);
+        rvGhost.classList.add("delta-even");
+        $("rv-ghost-sub").textContent = "target";
+      }
+    } else {
+      ghostStrip.classList.add("hidden");
+    }
+
+    $("rv-strokes").textContent = (workout.strokes || 0).toLocaleString();
   }
 
   function renderSnapshot(snap, eventKind) {
@@ -538,6 +717,12 @@
     const { s4, workout, opengym } = snap;
     const proj = workout.projections || {};
     const ghost = workout.ghost || {};
+
+    const nextTankL = Number(s4.configured_tank_volume_l || 18.0);
+    if (nextTankL > 0 && Math.abs(nextTankL - activeTankLevelL) > 0.01) {
+      activeTankLevelL = nextTankL;
+      populateGhostSelector(latestWorkouts, ghost.mode || null);
+    }
 
     // S4 pill & header hardware summary
     const s4Dot = $("s4-dot");
@@ -548,7 +733,8 @@
       const ver = s4.firmware ? ` v${s4.firmware}` : "";
       s4Text.textContent = `${s4.model || "S4"}${ver}`;
       const hwBits = [];
-      if (s4.tank_volume_l > 0) hwBits.push(`${s4.tank_volume_l.toFixed(1)}L tank`);
+      const shownTank = s4.configured_tank_volume_l || s4.tank_volume_l;
+      if (shownTank > 0) hwBits.push(`${Number(shownTank).toFixed(1)}L tank`);
       if (s4.battery_status && s4.battery_status !== "Unknown") {
         hwBits.push(s4.battery_low ? "Bat LOW" : "Bat OK");
       }
@@ -562,7 +748,11 @@
     // S4 Hardware Drawer
     $("hw-firmware").textContent = s4.connected ? (s4.firmware ? `v${s4.firmware}` : "Connected") : "Offline";
     $("hw-model").textContent = `WaterRower ${s4.model || "S4"}${s4.s4_workout_mode ? ` · ${s4.s4_workout_mode}` : ""}`;
-    $("hw-tank").textContent = s4.tank_volume_l > 0 ? `${s4.tank_volume_l.toFixed(1)} L` : "--";
+    const calL = Number(s4.configured_tank_volume_l || 18.0);
+    const calFactor = Number(s4.watt_calibration_factor || (calL / STANDARD_TANK_L));
+    $("hw-tank").textContent = `${calL.toFixed(1)} L`;
+    const s4RegTxt = s4.tank_volume_l > 0 ? `S4 0x0A9: ${s4.tank_volume_l.toFixed(1)}L` : "S4 0x0A9: --";
+    $("hw-tank-sub").textContent = `${s4RegTxt} · ${calFactor.toFixed(3)}× vs 17L`;
     const batEl = $("hw-battery");
     batEl.className = "hw-val";
     if (!s4.connected) {
@@ -750,8 +940,12 @@
       $("ghost-dist").textContent = active ? `${Math.round(ghost.distance_m || 0).toLocaleString()} m` : (ghost.workout_distance_m ? `${Math.round(ghost.workout_distance_m).toLocaleString()} m` : "Target");
     }
 
-    drawChart($("live-chart"), workout.chart || [], ghost);
-    drawStrokeCurve($("stroke-chart"), curve);
+    renderRowerView(s4, workout, proj, ghost, dpsVal);
+
+    if (viewMode !== "rower") {
+      drawChart($("live-chart"), workout.chart || [], ghost);
+      drawStrokeCurve($("stroke-chart"), curve);
+    }
   }
 
   // ---------- History ----------
@@ -909,6 +1103,18 @@
 
   // ---------- Settings ----------
 
+  function updateTankCalHint(val) {
+    const hint = $("tank-cal-hint");
+    if (!hint) return;
+    const num = parseFloat(val);
+    const L = Number.isFinite(num) ? Math.max(13, Math.min(21, num)) : 18.0;
+    const factor = L / STANDARD_TANK_L;
+    const coeff = (BASE_POWER_COEFF * factor).toFixed(2);
+    const pct = ((factor - 1) * 100);
+    const sign = pct >= 0 ? "+" : "";
+    hint.innerHTML = `Active: <strong>${L.toFixed(1)} L</strong> (${sign}${pct.toFixed(1)}% vs 17.0 L std · <code>P = ${coeff} × v³</code>). Raw S4 watts (<code>0x088</code>) are scaled only if S4 register <code>0x0A9</code> differs from this level.`;
+  }
+
   async function openSettings() {
     try {
       const s = await api("/api/settings");
@@ -918,6 +1124,8 @@
         ? `Saved (${s.opengym_token_hint}) — paste new token to replace`
         : "Paste token from OpenGym Settings → Integrations → API tokens";
       $("set-opengym-auto").checked = !!s.opengym_auto_sync;
+      $("set-tank-level").value = s.tank_water_level_l != null ? s.tank_water_level_l : 18.0;
+      updateTankCalHint($("set-tank-level").value);
       $("set-idle-sec").value = s.auto_finish_idle_sec || 120;
       $("set-min-meters").value = s.min_workout_meters || 50;
       $("set-serial-port").value = s.serial_port || "";
@@ -932,9 +1140,11 @@
   async function saveSettings(ev) {
     ev.preventDefault();
     try {
+      const tankVal = parseFloat($("set-tank-level").value);
       const payload = {
         opengym_url: $("set-opengym-url").value.trim(),
         opengym_auto_sync: $("set-opengym-auto").checked,
+        tank_water_level_l: Number.isFinite(tankVal) ? tankVal : 18.0,
         auto_finish_idle_sec: parseInt($("set-idle-sec").value, 10) || 120,
         min_workout_meters: parseInt($("set-min-meters").value, 10) || 50,
         serial_port: $("set-serial-port").value.trim(),
@@ -942,8 +1152,11 @@
       const tok = $("set-opengym-token").value.trim();
       if (tok) payload.opengym_token = tok;
 
-      await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
-      showToast("Settings saved.");
+      const updated = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+      if (updated && updated.tank_water_level_l) {
+        activeTankLevelL = Number(updated.tank_water_level_l);
+      }
+      showToast(`Settings saved (${activeTankLevelL.toFixed(1)}L tank calibration).`);
       closeModal("settings-modal");
       const snap = await api("/api/status");
       renderSnapshot(snap);
@@ -1000,33 +1213,24 @@
 
   // ---------- Controls ----------
 
-  $("btn-start").addEventListener("click", async () => {
+  async function handleStartClick() {
     try {
       const res = await api("/api/workout/start", { method: "POST" });
       renderSnapshot(res.snapshot);
       showToast("Workout started.");
     } catch (err) { showToast(err.message, true); }
-  });
+  }
 
-  $("btn-save").addEventListener("click", async () => {
+  async function handleSaveClick() {
     try {
       const res = await api("/api/workout/save", { method: "POST", body: JSON.stringify({}) });
       renderSnapshot(res.snapshot);
       showToast(`Saved "${res.workout.name}" (.fit & .tcx exported)`);
       await loadHistory();
     } catch (err) { showToast(err.message, true); }
-  });
+  }
 
-  $("btn-discard").addEventListener("click", async () => {
-    if (!confirm("Discard the current active workout without saving?")) return;
-    try {
-      const res = await api("/api/workout/discard", { method: "POST" });
-      renderSnapshot(res.snapshot);
-      showToast("Active workout discarded.");
-    } catch (err) { showToast(err.message, true); }
-  });
-
-  $("btn-reset").addEventListener("click", async () => {
+  async function handleResetClick() {
     if (!confirm("Reset the WaterRower S4 monitor to zero? (Any active workout over the minimum distance will be saved first.)")) return;
     try {
       const res = await api("/api/s4/reset", { method: "POST" });
@@ -1038,7 +1242,28 @@
         showToast("WaterRower S4 reset.");
       }
     } catch (err) { showToast(err.message, true); }
+  }
+
+  $("btn-start").addEventListener("click", handleStartClick);
+  $("rv-btn-start").addEventListener("click", handleStartClick);
+
+  $("btn-save").addEventListener("click", handleSaveClick);
+  $("rv-btn-save").addEventListener("click", handleSaveClick);
+
+  $("btn-discard").addEventListener("click", async () => {
+    if (!confirm("Discard the current active workout without saving?")) return;
+    try {
+      const res = await api("/api/workout/discard", { method: "POST" });
+      renderSnapshot(res.snapshot);
+      showToast("Active workout discarded.");
+    } catch (err) { showToast(err.message, true); }
   });
+
+  $("btn-reset").addEventListener("click", handleResetClick);
+  $("rv-btn-reset").addEventListener("click", handleResetClick);
+
+  $("set-tank-level").addEventListener("input", (e) => updateTankCalHint(e.target.value));
+  $("rv-tank-badge").addEventListener("click", openSettings);
 
   $("btn-refresh").addEventListener("click", loadHistory);
   $("btn-settings").addEventListener("click", openSettings);

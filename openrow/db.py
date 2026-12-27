@@ -129,6 +129,11 @@ class Database:
     def get_effective_settings(self, cfg: AppConfig) -> dict[str, Any]:
         with self._lock:
             rows = {r["key"]: r["value"] for r in self._conn.execute("SELECT key, value FROM settings").fetchall()}
+        try:
+            tank_l = float(rows.get("tank_water_level_l", str(cfg.tank_water_level_l)))
+        except (TypeError, ValueError):
+            tank_l = cfg.tank_water_level_l
+        tank_l = round(max(13.0, min(21.0, tank_l)), 1)
         return {
             "serial_port": rows.get("serial_port", cfg.serial_port),
             "opengym_url": rows.get("opengym_url", cfg.opengym_url),
@@ -137,6 +142,7 @@ class Database:
             in ("1", "true", "yes", "on"),
             "auto_finish_idle_sec": max(15, int(rows.get("auto_finish_idle_sec", str(cfg.auto_finish_idle_sec)))),
             "min_workout_meters": max(10, int(rows.get("min_workout_meters", str(cfg.min_workout_meters)))),
+            "tank_water_level_l": tank_l,
             "ghost_mode": rows.get("ghost_mode", "auto"),
         }
 

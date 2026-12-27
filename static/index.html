@@ -4,10 +4,91 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OpenRow — WaterRower S4 Live</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
-  <div class="app">
+  <!-- Full-Viewport "On the Rower" Distance-Legible Cockpit -->
+  <section id="rower-view" class="rower-view hidden" aria-label="On the Rower Live Display">
+    <header class="rv-topbar">
+      <div class="rv-status">
+        <span class="pulse-ring" id="rv-stroke-ring"></span>
+        <span class="rv-state" id="rv-state-text">READY</span>
+        <span class="rv-tank-badge" id="rv-tank-badge" title="Active tank water level calibration">18L</span>
+      </div>
+      <div class="rv-actions">
+        <button type="button" class="rv-btn rv-btn-primary" id="rv-btn-start">Start</button>
+        <button type="button" class="rv-btn rv-btn-success hidden" id="rv-btn-save">Save</button>
+        <button type="button" class="rv-btn rv-btn-ghost" id="rv-btn-reset" title="Reset S4 counters to zero">Reset</button>
+        <button type="button" class="rv-btn rv-btn-detailed" id="rv-btn-detailed" title="Switch back to Detailed dashboard">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1" />
+            <rect x="14" y="3" width="7" height="7" rx="1" />
+            <rect x="3" y="14" width="7" height="7" rx="1" />
+            <rect x="14" y="14" width="7" height="7" rx="1" />
+          </svg>
+          <span>Detailed</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="rv-grid">
+      <div class="rv-hero-split" id="rv-split-card">
+        <div class="rv-label">SPLIT <span class="rv-unit">/500M</span></div>
+        <div class="rv-num rv-num-hero" id="rv-split">--:--</div>
+        <div class="rv-sub">AVG <span id="rv-avg-split">--:--</span></div>
+      </div>
+
+      <div class="rv-quad">
+        <div class="rv-cell rv-cell-watts">
+          <div class="rv-label">WATTS</div>
+          <div class="rv-num rv-num-cyan"><span id="rv-watts">0</span><span class="rv-unit-inline">W</span></div>
+          <div class="rv-sub">AVG <span id="rv-avg-watts">0</span> W</div>
+        </div>
+
+        <div class="rv-cell rv-cell-spm">
+          <div class="rv-label">STROKE RATE</div>
+          <div class="rv-num rv-num-amber"><span id="rv-spm">0</span><span class="rv-unit-inline">SPM</span></div>
+          <div class="rv-sub"><span id="rv-phase">IDLE</span> · AVG <span id="rv-avg-spm">0</span></div>
+        </div>
+
+        <div class="rv-cell rv-cell-dist">
+          <div class="rv-label">DISTANCE</div>
+          <div class="rv-num"><span id="rv-distance">0</span><span class="rv-unit-inline">m</span></div>
+          <div class="rv-sub"><span id="rv-dps">--</span> m/str</div>
+        </div>
+
+        <div class="rv-cell rv-cell-time">
+          <div class="rv-label">TIME</div>
+          <div class="rv-num" id="rv-time">0:00</div>
+          <div class="rv-sub" id="rv-time-sub">AUTO-DETECT</div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="rv-strip" aria-label="Secondary telemetry">
+      <div class="rv-strip-item" id="rv-strip-ratio">
+        <span class="rv-strip-k">D:R</span>
+        <strong class="rv-strip-v" id="rv-ratio">--</strong>
+        <span class="rv-strip-meta" id="rv-ratio-times"></span>
+      </div>
+      <div class="rv-strip-item" id="rv-strip-hr">
+        <span class="rv-strip-k">HR</span>
+        <strong class="rv-strip-v" id="rv-hr">--</strong>
+        <span class="rv-strip-meta">bpm</span>
+      </div>
+      <div class="rv-strip-item hidden" id="rv-strip-ghost">
+        <span class="rv-strip-k">GHOST</span>
+        <strong class="rv-strip-v" id="rv-ghost">--</strong>
+        <span class="rv-strip-meta" id="rv-ghost-sub"></span>
+      </div>
+      <div class="rv-strip-item rv-strip-extra">
+        <span class="rv-strip-k">STR</span>
+        <strong class="rv-strip-v" id="rv-strokes">0</strong>
+      </div>
+    </footer>
+  </section>
+
+  <div class="app" id="detailed-view">
     <header class="topbar">
       <div class="brand">
         <div class="logo-mark" aria-hidden="true">
@@ -22,6 +103,21 @@
           <div class="brand-title">OpenRow</div>
           <div class="brand-sub" id="s4-port-label">WaterRower S4</div>
         </div>
+      </div>
+
+      <div class="view-toggle" role="group" aria-label="Display mode">
+        <button type="button" class="view-toggle-btn" id="btn-view-rower" data-view="rower" aria-pressed="false" title="Big-screen distance-legible view while rowing">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 3h6v6" />
+            <path d="M9 21H3v-6" />
+            <path d="M21 3l-7 7" />
+            <path d="M3 21l7-7" />
+          </svg>
+          <span>On the Rower</span>
+        </button>
+        <button type="button" class="view-toggle-btn active" id="btn-view-detailed" data-view="detailed" aria-pressed="true" title="Full telemetry, charts, splits, and history">
+          <span>Detailed</span>
+        </button>
       </div>
 
       <div class="status-pills">
@@ -56,9 +152,9 @@
           <div class="hw-sub" id="hw-model">Model S4</div>
         </div>
         <div class="hw-item">
-          <div class="metric-label">Tank Volume</div>
+          <div class="metric-label">Tank &amp; Watt Calibration</div>
           <div class="hw-val" id="hw-tank">--</div>
-          <div class="hw-sub">S4 register 0x0A9</div>
+          <div class="hw-sub" id="hw-tank-sub">S4 0x0A9 · 18.0L cal</div>
         </div>
         <div class="hw-item">
           <div class="metric-label">Battery</div>
@@ -436,6 +532,11 @@
         </div>
 
         <div class="form-section-title">WaterRower S4 &amp; Auto-Detection</div>
+        <label class="field">
+          <span>Tank Water Level (Liters — Wattage Calibration)</span>
+          <input type="number" id="set-tank-level" min="13" max="21" step="0.5" placeholder="18.0" />
+          <small class="hint" id="tank-cal-hint">Default <strong>18.0 L</strong> (standard S4 baseline is 17.0 L). Speed power uses <code>P = 2.80 × (L / 17.0) × v³</code> (+5.9% at 18L); raw S4 watts are scaled only if S4 register <code>0x0A9</code> differs from your tank level.</small>
+        </label>
         <div class="two-col">
           <label class="field">
             <span>Auto-finish idle timeout (sec)</span>
@@ -459,6 +560,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

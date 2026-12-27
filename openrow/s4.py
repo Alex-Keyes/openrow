@@ -17,6 +17,37 @@ import serial
 logger = logging.getLogger("openrow.s4")
 
 BAUD_RATE = 19200
+# WaterRower S4 fluid drag / wattage calibration constants:
+# Standard WaterRower factory calibration is 17.0 L (where P ≈ 2.80 * v^3).
+# Fluid drag power scales proportionally with tank water volume: P = 2.80 * (L / 17.0) * v^3.
+STANDARD_TANK_VOLUME_L = 17.0
+DEFAULT_TANK_VOLUME_L = 18.0
+MIN_TANK_VOLUME_L = 13.0
+MAX_TANK_VOLUME_L = 21.0
+BASE_POWER_COEFF = 2.80
+
+
+def clamp_tank_volume_l(volume_l: float) -> float:
+    """Clamp configured tank water level (liters) to realistic WaterRower bounds."""
+    return round(max(MIN_TANK_VOLUME_L, min(MAX_TANK_VOLUME_L, float(volume_l))), 1)
+
+
+def tank_calibration_factor(
+    tank_volume_l: float = DEFAULT_TANK_VOLUME_L,
+    reference_volume_l: float = STANDARD_TANK_VOLUME_L,
+) -> float:
+    """Return fluid-drag scaling ratio L / reference_L (default 18.0 / 17.0 ≈ 1.0588)."""
+    ref = reference_volume_l if reference_volume_l > 0 else STANDARD_TANK_VOLUME_L
+    vol = clamp_tank_volume_l(tank_volume_l) if tank_volume_l > 0 else DEFAULT_TANK_VOLUME_L
+    return vol / ref
+
+
+def speed_to_watts(speed_mps: float, tank_volume_l: float = DEFAULT_TANK_VOLUME_L) -> float:
+    """Compute water-level-calibrated rowing power: P = 2.80 * (L / 17.0) * v^3."""
+    if speed_mps <= 0.0:
+        return 0.0
+    factor = tank_calibration_factor(tank_volume_l, STANDARD_TANK_VOLUME_L)
+    return round(BASE_POWER_COEFF * factor * (speed_mps**3), 1)
 # S4 memory map poll list (commands sent round-robin with polite pacing)
 POLL_COMMANDS = (
     "IRD055",  # total distance meters (2B)
@@ -139,7 +170,8 @@ class S4RawState:
     last_stroke_ts: float = 0.0
 
     # Hardware / device info
-    tank_volume_l: float = 0.0
+    tank_volume_l: float = 0.0  # Raw S4 register 0x0A9 reading (0.0 if unread)
+    configured_tank_volume_l: float = DEFAULT_TANK_VOLUME_L  # Active calibration setting (default 18.0L)
     battery_low: bool | None = None
     misc_flags: int | None = None
     workout_flags: int | None = None
@@ -189,25 +221,54 @@ class S4RawState:
         return self.avg_speed_cm_s / 100.0
 
     @property
+    def effective_tank_volume_l(self) -> float:
+        if self.configured_tank_volume_l > 0:
+            return clamp_tank_volume_l(self.configured_tank_volume_l)
+        if self.tank_volume_l >= MIN_TANK_VOLUME_L:
+            return clamp_tank_volume_l(self.tank_volume_l)
+        return DEFAULT_TANK_VOLUME_L
+
+    @property
+    def watt_calibration_factor(self) -> float:
+        """Power multiplier relative to 17.0L standard ergometer baseline (e.g. 18/17 = 1.0588)."""
+        return round(tank_calibration_factor(self.effective_tank_volume_l, STANDARD_TANK_VOLUME_L), 4)
+
+    @property
+    def s4_watt_scale(self) -> float:
+        """Correction factor for raw S4 0x088 watts if S4's internal 0x0A9 volume differs from configured water level.
+
+        When the S4 monitor's own register 0x0A9 already matches the configured water level
+        (e.g. both 18.0L), scale is 1.0 so raw S4 watts are not double-scaled. If the S4 is
+        still on factory 17.0L (or 0x0A9 is unread) while configured for 18.0L, scale is 18/17.
+        """
+        s4_ref = (
+            self.tank_volume_l
+            if MIN_TANK_VOLUME_L <= self.tank_volume_l <= MAX_TANK_VOLUME_L
+            else STANDARD_TANK_VOLUME_L
+        )
+        return self.effective_tank_volume_l / s4_ref
+
+    @property
     def speed_watts(self) -> float:
         if self.speed_cm_s > 0:
             v = self.speed_cm_s / 100.0
-            # Standard rowing ergometer power curve P = 2.80 * v^3
-            return round(2.80 * (v**3), 1)
+            # Water-level-calibrated rowing power curve: P = 2.80 * (L / 17.0) * v^3
+            return speed_to_watts(v, self.effective_tank_volume_l)
         return 0.0
 
     @property
     def watts(self) -> float:
         sw = self.speed_watts
         if self.watts_raw > 0:
+            calibrated_raw = round(self.watts_raw * self.s4_watt_scale, 1)
             # S4 register 0x088 can momentarily spike or drop to 1W between strokes;
-            # accept raw S4 watts when consistent with flywheel speed, otherwise use smooth speed power.
+            # accept calibrated raw S4 watts when consistent with flywheel speed, otherwise use smooth speed power.
             if sw > 0:
-                if (0.35 * sw) <= self.watts_raw <= max(sw * 2.2, 60.0):
-                    return float(self.watts_raw)
+                if (0.35 * sw) <= calibrated_raw <= max(sw * 2.2, 60.0):
+                    return calibrated_raw
                 return sw
-            if self.stroke_phase == "drive" and self.watts_raw <= 1500:
-                return float(self.watts_raw)
+            if self.stroke_phase == "drive" and calibrated_raw <= 1500:
+                return calibrated_raw
         return sw
 
     @property
@@ -257,6 +318,9 @@ class S4RawState:
             "firmware": self.firmware,
             "error": self.error,
             "tank_volume_l": self.tank_volume_l,
+            "configured_tank_volume_l": self.effective_tank_volume_l,
+            "watt_calibration_factor": self.watt_calibration_factor,
+            "s4_watt_scale": round(self.s4_watt_scale, 4),
             "battery_low": self.battery_low,
             "battery_status": self.battery_status,
             "misc_flags": self.misc_flags,
@@ -296,9 +360,11 @@ class S4Reader:
         self,
         get_preferred_port: Callable[[], str],
         on_update: Callable[[S4RawState, str], None],
+        get_tank_volume_l: Callable[[], float] | None = None,
     ) -> None:
         self._get_preferred_port = get_preferred_port
         self._on_update = on_update
+        self._get_tank_volume_l = get_tank_volume_l or (lambda: DEFAULT_TANK_VOLUME_L)
         self._stop_event = threading.Event()
         self._cmd_queue: queue.Queue[str] = queue.Queue()
         self._lock = threading.RLock()
@@ -370,6 +436,7 @@ class S4Reader:
                 last_pulse_ts=self._state.last_pulse_ts,
                 last_stroke_ts=self._state.last_stroke_ts,
                 tank_volume_l=self._state.tank_volume_l,
+                configured_tank_volume_l=clamp_tank_volume_l(self._get_tank_volume_l()),
                 battery_low=self._state.battery_low,
                 misc_flags=self._state.misc_flags,
                 workout_flags=self._state.workout_flags,

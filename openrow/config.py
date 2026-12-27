@@ -17,6 +17,14 @@ ENV_PATH = PROJECT_DIR / ".env"
 load_dotenv(ENV_PATH)
 
 
+def _parse_tank_level(raw: str, default: float = 18.0) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return round(max(13.0, min(21.0, val)), 1)
+
+
 @dataclass
 class AppConfig:
     host: str = os.getenv("OPENROW_HOST", "0.0.0.0")
@@ -27,6 +35,7 @@ class AppConfig:
     opengym_auto_sync: bool = os.getenv("OPENGYM_AUTO_SYNC", "true").lower() in ("1", "true", "yes", "on")
     auto_finish_idle_sec: int = int(os.getenv("AUTO_FINISH_IDLE_SEC", "120"))
     min_workout_meters: int = int(os.getenv("MIN_WORKOUT_METERS", "50"))
+    tank_water_level_l: float = _parse_tank_level(os.getenv("TANK_WATER_LEVEL_L", "18.0"))
 
 
 def ensure_dirs() -> None:

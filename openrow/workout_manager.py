@@ -16,7 +16,7 @@ from .config import AppConfig, EXPORTS_DIR
 from .db import Database
 from .exporters import export_fit, export_tcx
 from .opengym import sync_workout_to_opengym
-from .s4 import S4RawState, S4Reader
+from .s4 import DEFAULT_TANK_VOLUME_L, S4RawState, S4Reader, speed_to_watts
 
 logger = logging.getLogger("openrow.workout")
 
@@ -28,6 +28,7 @@ def compute_500m_splits(
     current_strokes: int | None = None,
     current_split_500m_s: float = 0.0,
     is_active: bool = False,
+    tank_volume_l: float = DEFAULT_TANK_VOLUME_L,
 ) -> list[dict[str, Any]]:
     """Compute completed 500m splits plus an optional in-progress partial split."""
     if not samples:
@@ -43,7 +44,7 @@ def compute_500m_splits(
                     "distance_m": round(seg_dist, 1),
                     "duration_s": round(seg_dur, 1),
                     "pace_500m_s": pace,
-                    "avg_watts": round(2.80 * ((seg_dist / seg_dur) ** 3), 1) if seg_dur > 0 else 0.0,
+                    "avg_watts": speed_to_watts(seg_dist / seg_dur, tank_volume_l) if seg_dur > 0 else 0.0,
                     "avg_spm": 0.0,
                     "strokes": int(current_strokes or 0),
                     "avg_hr": 0.0,
@@ -98,7 +99,7 @@ def compute_500m_splits(
         hrs = [float(s["heart_rate"]) for s in seg if float(s.get("heart_rate", 0.0) or 0.0) > 0]
         seg_dist = max(0.0, end_m - start_m)
         avg_w = round(sum(ws) / len(ws), 1) if ws else (
-            round(2.80 * ((seg_dist / dur_s) ** 3), 1) if dur_s > 0.5 and seg_dist > 0 else 0.0
+            speed_to_watts(seg_dist / dur_s, tank_volume_l) if dur_s > 0.5 and seg_dist > 0 else 0.0
         )
         avg_spm = round(sum(spms) / len(spms), 1) if spms else 0.0
         avg_hr = round(sum(hrs) / len(hrs), 1) if hrs else 0.0
@@ -320,6 +321,7 @@ class WorkoutManager:
         self.reader = S4Reader(
             get_preferred_port=lambda: self.db.get_effective_settings(self.cfg)["serial_port"],
             on_update=self._on_s4_update,
+            get_tank_volume_l=lambda: self.db.get_effective_settings(self.cfg)["tank_water_level_l"],
         )
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -422,7 +424,19 @@ class WorkoutManager:
         with self._lock:
             self._reload_ghost_locked()
 
-    def _evaluate_ghost_locked(self, elapsed_s: float, current_distance_m: float, is_active: bool) -> dict[str, Any]:
+    def notify_settings_changed(self) -> dict[str, Any]:
+        with self._lock:
+            snap = self.get_snapshot()
+        self._broadcast({"type": "state", "event": "settings", "data": snap})
+        return snap
+
+    def _evaluate_ghost_locked(
+        self,
+        elapsed_s: float,
+        current_distance_m: float,
+        is_active: bool,
+        tank_volume_l: float = DEFAULT_TANK_VOLUME_L,
+    ) -> dict[str, Any]:
         mode = self._ghost_mode
         if mode == "off":
             return {"active": False, "mode": "off", "label": "Off"}
@@ -430,7 +444,7 @@ class WorkoutManager:
         if self._ghost_target_split_s > 0:
             split_s = self._ghost_target_split_s
             speed_mps = 500.0 / split_s
-            watts = round(2.80 * (speed_mps**3), 1)
+            watts = speed_to_watts(speed_mps, tank_volume_l)
             ghost_dist = round(speed_mps * elapsed_s, 1) if is_active else 0.0
             delta_m = round(current_distance_m - ghost_dist, 1) if is_active else 0.0
             delta_s = round(delta_m / speed_mps, 1) if is_active and speed_mps > 0 else 0.0
@@ -500,12 +514,16 @@ class WorkoutManager:
             "extrapolated": extrap,
         }
 
-    def _ghost_watts_at_locked(self, elapsed_s: float) -> float | None:
+    def _ghost_watts_at_locked(
+        self,
+        elapsed_s: float,
+        tank_volume_l: float = DEFAULT_TANK_VOLUME_L,
+    ) -> float | None:
         if self._ghost_mode == "off":
             return None
         if self._ghost_target_split_s > 0:
             speed_mps = 500.0 / self._ghost_target_split_s
-            return round(2.80 * (speed_mps**3), 1)
+            return speed_to_watts(speed_mps, tank_volume_l)
         w = self._ghost_workout
         if not w:
             return None
@@ -797,8 +815,10 @@ class WorkoutManager:
         active_drive = [s["drive_s"] for s in samples if s.get("drive_s", 0) > 0]
         active_rec = [s["recovery_s"] for s in samples if s.get("recovery_s", 0) > 0]
 
+        settings = self.db.get_effective_settings(self.cfg)
+        eff_tank_l = settings["tank_water_level_l"]
         avg_watts = round(sum(active_watts) / len(active_watts), 1) if active_watts else (
-            round(2.80 * (avg_speed_mps**3), 1) if avg_speed_mps > 0 else 0.0
+            speed_to_watts(avg_speed_mps, eff_tank_l) if avg_speed_mps > 0 else 0.0
         )
         max_watts = round(max(active_watts), 1) if active_watts else avg_watts
         avg_spm = round(sum(active_spm) / len(active_spm), 1) if active_spm else (
@@ -839,7 +859,7 @@ class WorkoutManager:
             "avg_drive_s": avg_drive,
             "avg_recovery_s": avg_rec,
             "avg_ratio": avg_ratio,
-            "tank_volume_l": self._last_raw.tank_volume_l,
+            "tank_volume_l": eff_tank_l,
             "notes": notes.strip(),
             "tcx_path": str(tcx_path),
             "fit_path": str(fit_path),
@@ -921,6 +941,8 @@ class WorkoutManager:
             now = time.time()
             raw = self._last_raw
             settings = self.db.get_effective_settings(self.cfg)
+            eff_tank_l = settings["tank_water_level_l"]
+            raw.configured_tank_volume_l = eff_tank_l
             is_active = self._status == "active"
             elapsed_s = max(0.0, round(now - self._started_at, 1)) if is_active and self._started_at > 0 else 0.0
             idle_for = max(0.0, round(now - self._last_activity_ts, 1)) if is_active else 0.0
@@ -936,7 +958,7 @@ class WorkoutManager:
 
             active_watts = [s["watts"] for s in self._samples if s["watts"] > 0]
             avg_watts = round(sum(active_watts) / len(active_watts), 1) if active_watts else (
-                round(2.80 * (avg_speed**3), 1) if avg_speed > 0.15 else 0.0
+                speed_to_watts(avg_speed, eff_tank_l) if avg_speed > 0.15 else 0.0
             )
             active_spm = [s["stroke_rate"] for s in self._samples if s["stroke_rate"] > 0]
             avg_spm = round(sum(active_spm) / len(active_spm), 1) if active_spm else 0.0
@@ -951,6 +973,7 @@ class WorkoutManager:
                 current_strokes=self._strokes,
                 current_split_500m_s=raw.split_500m_s,
                 is_active=is_active,
+                tank_volume_l=eff_tank_l,
             ) if is_active else []
 
             projections = compute_projections(
@@ -960,7 +983,7 @@ class WorkoutManager:
                 avg_speed_mps=avg_speed,
             )
 
-            ghost = self._evaluate_ghost_locked(elapsed_s, self._distance_m, is_active)
+            ghost = self._evaluate_ghost_locked(elapsed_s, self._distance_m, is_active, tank_volume_l=eff_tank_l)
 
             # Chart tail (last 300 points = 5 min rolling) with optional ghost watts reference
             chart_pts = self._samples[-300:]
@@ -975,7 +998,7 @@ class WorkoutManager:
                     "hr": s["heart_rate"],
                 }
                 if has_ghost_ref:
-                    gw = self._ghost_watts_at_locked(s["elapsed_s"])
+                    gw = self._ghost_watts_at_locked(s["elapsed_s"], tank_volume_l=eff_tank_l)
                     if gw is not None:
                         pt["gw"] = gw
                 chart_data.append(pt)
